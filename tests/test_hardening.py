@@ -8,10 +8,12 @@ import pytest
 
 from spyglass.db import (
     connect,
+    get_run,
     init_db,
     insert_entity,
     insert_run,
     list_entities,
+    list_observations,
     list_source_runs,
     source_health,
 )
@@ -20,6 +22,7 @@ from spyglass.orchestrator import (
     build_plan,
     create_run,
     execute_run,
+    extract_entities,
     gate_allows_aggressive,
     record_authorization,
     run_sources,
@@ -112,6 +115,8 @@ def test_budget_bounds_a_hanging_source(settings, monkeypatch):
     release = threading.Event()
 
     class Hanging(Source):
+        accepts = ("domain",)
+
         def run(self, target, ctx):
             release.wait(2.0)
             return SourceResult(source="slow", status="ok", record_count=1, data={})
@@ -137,6 +142,257 @@ def test_budget_bounds_a_hanging_source(settings, monkeypatch):
     assert elapsed < 1.0
     assert results[0]["status"] == "error"
     assert "timed out" in results[0]["error"]
+
+
+def test_a_slow_source_does_not_starve_the_rest_of_the_plan(settings, monkeypatch):
+    """No source may take more than half the budget, so the plan still finishes."""
+    release = threading.Event()
+
+    class Hanging(Source):
+        accepts = ("domain",)
+
+        def run(self, target, ctx):
+            release.wait(5.0)
+            return SourceResult(source="slow", status="ok", record_count=1, data={})
+
+    monkeypatch.setitem(ADAPTERS, "slow", Hanging)
+    monkeypatch.setitem(
+        META_BY_ID,
+        "slow",
+        SourceMeta(id="slow", label="Slow", layer="core", description="", accepts=("domain",)),
+    )
+    monkeypatch.setitem(ADAPTERS, "quick", _Stub("quick"))
+    monkeypatch.setitem(
+        META_BY_ID,
+        "quick",
+        SourceMeta(id="quick", label="Quick", layer="core", description="", accepts=("domain",)),
+    )
+    init_db(settings.db_path)
+    insert_run(settings.db_path, "probe", "example.com", "domain", "passive")
+
+    started = time.monotonic()
+    try:
+        results = run_sources(
+            settings, "probe", parse_website("example.com"), ["slow", "quick"], 4.0
+        )
+    finally:
+        release.set()
+    elapsed = time.monotonic() - started
+
+    by_id = {item["source"]: item for item in results}
+    assert elapsed < 3.5
+    assert by_id["slow"]["status"] == "error"
+    assert "timed out" in by_id["slow"]["error"]
+    assert by_id["quick"]["status"] == "ok"
+
+
+# --- Parallel execution ---------------------------------------------
+
+
+def test_sources_run_in_parallel_with_real_running_rows(settings, monkeypatch):
+    """Independent sources overlap; each row says 'running' while in flight."""
+    peer_started = threading.Event()
+
+    class WaitForPeer(Source):
+        accepts = ("domain",)
+
+        def run(self, target, ctx):
+            rows = {
+                row["source"]: row
+                for row in list_source_runs(settings.db_path, "probe")
+            }
+            assert rows["a"]["status"] == "running", (
+                "an in-flight source must be marked running"
+            )
+            if not peer_started.wait(2.0):
+                raise AssertionError("sources did not run in parallel")
+            return SourceResult(source="a", status="ok", record_count=1, data={})
+
+    class SignalPeer(Source):
+        accepts = ("domain",)
+
+        def run(self, target, ctx):
+            peer_started.set()
+            return SourceResult(source="b", status="ok", record_count=1, data={})
+
+    for source_id, adapter in (("a", WaitForPeer), ("b", SignalPeer)):
+        monkeypatch.setitem(ADAPTERS, source_id, adapter)
+        monkeypatch.setitem(
+            META_BY_ID,
+            source_id,
+            SourceMeta(
+                id=source_id, label=source_id.upper(), layer="core",
+                description="", accepts=("domain",),
+            ),
+        )
+    init_db(settings.db_path)
+    insert_run(settings.db_path, "probe", "example.com", "domain", "passive")
+
+    results = run_sources(
+        settings, "probe", parse_website("example.com"), ["a", "b"], 10.0
+    )
+
+    by_id = {item["source"]: item for item in results}
+    assert by_id["a"]["status"] == "ok"
+    assert by_id["b"]["status"] == "ok"
+    rows = list_source_runs(settings.db_path, "probe")
+    assert len(rows) == 2, "running rows finish in place: one row per source"
+    assert {row["status"] for row in rows} == {"ok"}
+    assert all(row["started_at"] and row["finished_at"] for row in rows)
+
+
+def test_nvd_matches_harvested_fingerprints(settings, monkeypatch):
+    """CPEs found during the run feed the derived CVE matcher."""
+    captured: list[dict] = []
+
+    class FakeNmap(Source):
+        accepts = ("domain", "ip")
+
+        def run(self, target, ctx):
+            return SourceResult(
+                source="nmap", status="ok", record_count=1,
+                data={
+                    "open_ports": [
+                        {
+                            "port": 443, "protocol": "tcp", "service": "https",
+                            "product": "nginx", "version": "1.18.0",
+                            "cpes": ["cpe:/a:nginx:nginx:1.18.0"],
+                        }
+                    ]
+                },
+            )
+
+    class FakeNvd:
+        def match(self, ctx, fingerprints, *, deadline=None):
+            captured.extend(fingerprints)
+            return SourceResult(
+                source="nvd", status="ok", record_count=1,
+                data={
+                    "matches": [
+                        {
+                            "cve": "CVE-2019-20372", "score": 5.3,
+                            "severity": "medium",
+                            "products": ["nginx:nginx:1.18.0"], "ports": [443],
+                            "url": "https://nvd.nist.gov/vuln/detail/CVE-2019-20372",
+                        }
+                    ],
+                    "basis": "version-match",
+                },
+            )
+
+    monkeypatch.setitem(ADAPTERS, "nmap", FakeNmap)
+    monkeypatch.setitem(
+        META_BY_ID, "nmap",
+        SourceMeta(
+            id="nmap", label="Port scan", layer="core", description="",
+            accepts=("domain", "ip"),
+        ),
+    )
+    monkeypatch.setattr("spyglass.orchestrator.NvdSource", FakeNvd)
+    init_db(settings.db_path)
+    insert_run(settings.db_path, "probe", "example.com", "domain", "passive")
+
+    results = run_sources(
+        settings, "probe", parse_website("example.com"), ["nmap", "nvd"], 10.0
+    )
+
+    by_id = {item["source"]: item for item in results}
+    assert by_id["nvd"]["status"] == "ok"
+    assert [item["cpe"] for item in captured] == ["cpe:/a:nginx:nginx:1.18.0"]
+    rows = {row["source"]: row for row in list_source_runs(settings.db_path, "probe")}
+    assert rows["nvd"]["status"] == "ok"
+    assert rows["nvd"]["data"]["matches"][0]["cve"] == "CVE-2019-20372"
+
+
+def test_nvd_observations_rank_by_severity(settings):
+    init_db(settings.db_path)
+    insert_run(settings.db_path, "probe", "1.1.1.1", "ip", "passive")
+    results = [
+        {
+            "source": "nvd",
+            "status": "ok",
+            "record_count": 2,
+            "data": {
+                "basis": "version-match",
+                "matches": [
+                    {
+                        "cve": "CVE-2021-41773", "score": 7.5, "severity": "high",
+                        "summary": "RCE.",
+                        "products": ["apache:http_server:2.4.49"], "ports": [80],
+                        "url": "https://nvd.nist.gov/vuln/detail/CVE-2021-41773",
+                    },
+                    {
+                        "cve": "CVE-2021-41774", "score": 9.8, "severity": "critical",
+                        "summary": "RCE.",
+                        "products": ["apache:http_server:2.4.49"], "ports": [80],
+                        "url": "https://nvd.nist.gov/vuln/detail/CVE-2021-41774",
+                    },
+                ],
+            },
+        }
+    ]
+    extract_entities(settings, "probe", parse_ip_target("1.1.1.1"), results)
+
+    observations = list_observations(settings.db_path, "probe")
+    assert len(observations) == 2
+    severities = {item["title"].split()[0]: item["severity"] for item in observations}
+    assert severities["CVE-2021-41774"] == "critical"
+    assert severities["CVE-2021-41773"] == "high"
+    assert all("not verified" in (item["detail"] or "") for item in observations)
+
+
+# --- Run options ------------------------------------------------------
+
+
+def test_create_run_accepts_and_stores_options(settings):
+    created = create_run(
+        settings, "example.com", mode="website", options={"version_detect": True}
+    )
+    run = get_run(settings.db_path, created["id"])
+    assert run["meta"]["options"] == {"version_detect": True}
+
+
+def test_create_run_rejects_unknown_or_mistyped_options(settings):
+    with pytest.raises(ValueError, match="unknown run option"):
+        create_run(settings, "example.com", mode="website", options={"fast": True})
+    with pytest.raises(ValueError, match="version_detect must be bool"):
+        create_run(
+            settings, "example.com", mode="website",
+            options={"version_detect": "yes"},
+        )
+
+
+def test_run_endpoint_validates_and_forwards_options(api, monkeypatch):
+    response = api.post(
+        "/api/runs",
+        json={"target": "example.com", "mode": "website", "options": "yes"},
+    )
+    assert response.status_code == 400
+
+    response = api.post(
+        "/api/runs",
+        json={"target": "example.com", "mode": "website", "options": {"bogus": 1}},
+    )
+    assert response.status_code == 400
+    assert "unknown run option" in response.get_json()["error"]
+
+    captured: dict = {}
+
+    def fake(settings, target, **kwargs):
+        captured.update(kwargs)
+        captured["target"] = target
+        return {"id": "abc", "target": target, "plan": [], "status": "queued"}
+
+    monkeypatch.setattr("spyglass.api.start_run_in_background", fake)
+    response = api.post(
+        "/api/runs",
+        json={
+            "target": "example.com", "mode": "website",
+            "options": {"version_detect": True},
+        },
+    )
+    assert response.status_code == 202
+    assert captured["options"] == {"version_detect": True}
 
 
 # --- Source health ----------------------------------------------------
@@ -187,7 +443,7 @@ def test_build_plan_narrows_to_selected_sources():
     assert "rdap" in plan
     assert "dns" not in plan
     assert "censys" in plan, "enrichment providers stay planned so they can report a skip reason"
-    assert plan[-1] == "subdomains", "derived sources still run last"
+    assert plan[-2:] == ["subdomains", "nvd"], "derived sources still run last"
 
 
 def test_build_plan_excludes_aggressive_by_default():
@@ -303,3 +559,102 @@ def test_censys_lookup_cap_is_enforced(settings, cache, http):
     ctx = SourceContext(settings=capped, cache=cache, http=http)
     with pytest.raises(SourceError, match="cap"):
         CensysSource().fetch(parse_ip_target("1.1.1.1"), ctx, "id:secret")
+
+
+# --- Secret redaction -------------------------------------------------
+#
+# httpx embeds the request URL in some exception strings, and Shodan puts its
+# key in the query string. Every path that turns an exception into text a user
+# can read — run records, credential tests, API responses — must scrub it.
+
+
+def test_redact_secrets_scrubs_query_parameters():
+    from spyglass.http import redact_secrets
+
+    message = redact_secrets(
+        "GET https://api.shodan.io/shodan/host/1.1.1.1?key=SECRET123&foo=1 failed"
+    )
+    assert "SECRET123" not in message
+    assert "key=<redacted>" in message
+    assert "foo=1" in message  # innocent parameters survive
+
+
+def test_redact_secrets_scrubs_bearer_tokens():
+    from spyglass.http import redact_secrets
+
+    message = redact_secrets('401 Unauthorized: {"Authorization": "Bearer abcd1234efgh"}')
+    assert "abcd1234efgh" not in message
+    assert "Bearer <redacted>" in message
+
+
+def test_redact_secrets_handles_empty_input():
+    from spyglass.http import redact_secrets
+
+    assert redact_secrets(None) == ""
+    assert redact_secrets("") == ""
+
+
+def test_keyed_source_transport_error_is_redacted(ctx, monkeypatch):
+    """A keyed request whose URL leaks the key must fail without the key."""
+    import httpx
+
+    from spyglass.sources.shodan import ShodanSource
+
+    def boom(self, target, ctx, key):
+        raise httpx.ConnectError(
+            f"connection reset https://api.shodan.io/shodan/host/{target.value}?key={key}"
+        )
+
+    monkeypatch.setattr(ShodanSource, "fetch", boom)
+    monkeypatch.setattr(ShodanSource, "api_key", lambda self, ctx: "SHODAN-SECRET-KEY")
+
+    with pytest.raises(SourceError) as raised:
+        ShodanSource().run(parse_ip_target("1.1.1.1"), ctx)
+
+    assert "SHODAN-SECRET-KEY" not in str(raised.value)
+    assert "key=<redacted>" in str(raised.value)
+
+
+def test_run_errors_are_redacted(settings, monkeypatch):
+    """An exploding source must not write its keyed URL into the database."""
+
+    class _Leaky(_Stub):
+        def run(self, target, ctx):
+            raise RuntimeError("boom https://api.example/v1?token=LEAKED-SECRET")
+
+    monkeypatch.setitem(ADAPTERS, "rdap", _Leaky("rdap"))
+    created = create_run(settings, "example.com", mode="website", sources=["rdap"])
+    execute_run(settings, created["id"])
+
+    rows = list_source_runs(settings.db_path, created["id"])
+    leaky = [row for row in rows if row["source"] == "rdap"]
+    assert leaky and leaky[0]["status"] == "error"
+    assert "LEAKED-SECRET" not in leaky[0]["error"]
+    assert "token=<redacted>" in leaky[0]["error"]
+
+
+def test_credential_test_message_is_redacted(api, monkeypatch):
+    """The test endpoint reports provider failures verbatim — but scrubbed."""
+    from spyglass.sources.shodan import ShodanSource
+
+    def leaky_test(self, ctx):
+        return False, "HTTP 401 https://api.shodan.io/shodan/host/1.1.1.1?key=LEAKED-KEY"
+
+    monkeypatch.setattr(ShodanSource, "test_key", leaky_test)
+    monkeypatch.setattr("spyglass.api.get_source", lambda provider: ShodanSource())
+
+    response = api.post("/api/credentials/shodan/test")
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["ok"] is False
+    assert "LEAKED-KEY" not in body["message"]
+    assert "key=<redacted>" in body["message"]
+
+    # The scrubbed message is what lands in credential history too.
+    from spyglass.db import connect
+
+    with connect(api.application.extensions["spyglass_settings"].db_path) as conn:
+        row = conn.execute(
+            "SELECT last_error FROM credential_status WHERE provider = 'shodan'"
+        ).fetchone()
+    assert row is not None and "LEAKED-KEY" not in (row["last_error"] or "")

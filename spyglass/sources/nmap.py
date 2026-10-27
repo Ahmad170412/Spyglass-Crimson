@@ -37,8 +37,11 @@ class NmapSource(Source):
             return str(target.ip)
         return primary_address(target.host or target.value)
 
-    def command(self, binary: str, address: str, ports: int, timeout: float) -> list[str]:
-        return [
+    def command(
+        self, binary: str, address: str, ports: int, timeout: float,
+        version_detect: bool = False,
+    ) -> list[str]:
+        command = [
             binary,
             "-Pn",  # no host discovery: we already know the target
             "-n",  # no reverse DNS
@@ -50,10 +53,14 @@ class NmapSource(Source):
             "1",
             "--host-timeout",
             f"{int(timeout)}s",
-            "-oX",
-            "-",
-            address,
         ]
+        if version_detect:
+            # Opt-in service/version detection: populates product, version and
+            # CPE fingerprints for CVE matching. Roughly doubles scan time, so
+            # it only runs when the caller asked for it.
+            command.append("-sV")
+        command.extend(["-oX", "-", address])
+        return command
 
     def run(self, target: Target, ctx: SourceContext) -> SourceResult:
         require_authorization(ctx, target)
@@ -62,8 +69,9 @@ class NmapSource(Source):
         binary = require_binary("nmap", "nmap")
         timeout = max(1.0, float(ctx.settings.nmap_timeout))
         ports = max(1, min(int(ctx.settings.nmap_top_ports), MAX_TOP_PORTS))
+        version_detect = bool(ctx.options.get("version_detect"))
 
-        command = self.command(binary, address, ports, timeout)
+        command = self.command(binary, address, ports, timeout, version_detect)
         try:
             completed = subprocess.run(
                 command,
@@ -123,6 +131,15 @@ class NmapSource(Source):
                 number = int(port.get("portid", "0"))
             except ValueError:
                 continue
+            # CPE lines only appear with -sV; they are the fingerprints the
+            # derived NVD matcher consumes.
+            cpes = [
+                text.strip()
+                for text in (
+                    (cpe.text or "") for cpe in (service.findall("cpe") if service is not None else [])
+                )
+                if text.strip()
+            ]
             open_ports.append(
                 {
                     "port": number,
@@ -130,6 +147,7 @@ class NmapSource(Source):
                     "service": service.get("name") if service is not None else None,
                     "product": service.get("product") if service is not None else None,
                     "version": service.get("version") if service is not None else None,
+                    "cpes": cpes,
                 }
             )
 

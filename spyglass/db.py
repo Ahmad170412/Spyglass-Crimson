@@ -206,6 +206,56 @@ def insert_run(
         conn.commit()
 
 
+def mark_source_running(db_path: str | Path, run_id: str, source: str) -> int:
+    """Insert a 'running' row for a source about to start; returns its id.
+
+    Sources execute in parallel, so the dashboard reads per-source rows to
+    know what is actually in flight instead of guessing from plan order.
+    """
+    with connect(db_path) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO source_runs (run_id, source, status, started_at, record_count)
+            VALUES (?, ?, 'running', ?, 0)
+            """,
+            (run_id, source, utcnow()),
+        )
+        conn.commit()
+        return int(cursor.lastrowid)
+
+
+def finish_source_run(
+    db_path: str | Path,
+    row_id: int,
+    status: str,
+    *,
+    record_count: int = 0,
+    error: str | None = None,
+    data: Any | None = None,
+    duration_ms: int | None = None,
+) -> None:
+    """Complete a running source row in place (no duplicate rows per source)."""
+    with connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE source_runs
+            SET status = ?, finished_at = ?, duration_ms = ?, record_count = ?,
+                error = ?, data_json = ?
+            WHERE id = ?
+            """,
+            (
+                status,
+                utcnow(),
+                duration_ms,
+                record_count,
+                error,
+                json.dumps(data) if data is not None else None,
+                row_id,
+            ),
+        )
+        conn.commit()
+
+
 def insert_source_run(
     db_path: str | Path,
     run_id: str,

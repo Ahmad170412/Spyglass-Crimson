@@ -63,11 +63,53 @@ def _mock_keyless_ip(respx, address: str = "1.1.1.1") -> None:
     respx.get("https://www.spamhaus.org/drop/drop_v6.json").mock(
         return_value=httpx.Response(200, text="")
     )
+    respx.get(url__regex=r"https://api\.mnemonic\.no/pdns/v3.*").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "responseCode": 200,
+                "count": 1,
+                "messages": [],
+                "data": [
+                    {
+                        "query": "one.one.one.one",
+                        "answer": address,
+                        "rrtype": "a",
+                        "rrclass": "in",
+                        "times": 42,
+                        "firstSeenTimestamp": 1700000000000,
+                        "lastSeenTimestamp": 1790000000000,
+                    }
+                ],
+            },
+        )
+    )
+    respx.get("https://rules.emergingthreats.net/blockrules/compromised-ips.txt").mock(
+        return_value=httpx.Response(200, text="203.0.113.9\n")
+    )
+    respx.get("https://lists.blocklist.de/lists/all.txt").mock(
+        return_value=httpx.Response(200, text="198.51.100.44\n")
+    )
+    respx.get(f"https://api.greynoise.io/v3/community/{address}").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "ip": address,
+                "noise": False,
+                "riot": True,
+                "classification": "benign",
+                "name": "cloudflare",
+                "link": "https://viz.greynoise.io/ip/1.1.1.1",
+                "last_seen": "2026-10-25",
+                "message": "Success",
+            },
+        )
+    )
 
 
 def test_build_plan_orders_derived_last():
     plan = build_plan("domain", None, "passive")
-    assert plan[-1] == "subdomains"
+    assert plan[-2:] == ["subdomains", "nvd"], "derived sources run last"
     assert "rdap" in plan
 
 
@@ -77,7 +119,21 @@ def test_build_plan_cidr_uses_ip_sources():
 
 def test_build_plan_layer_filter():
     core_only = build_plan("domain", "core", "passive")
-    assert all(src in {"rdap", "dns", "ct", "wayback", "subdomains"} for src in core_only)
+    assert all(
+        src
+        in {
+            "rdap",
+            "dns",
+            "passivedns",
+            "ct",
+            "wayback",
+            "commoncrawl",
+            "openphish",
+            "subdomains",
+            "nvd",
+        }
+        for src in core_only
+    )
 
 
 @respx.mock

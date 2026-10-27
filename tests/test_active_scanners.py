@@ -132,6 +132,40 @@ def test_nmap_command_is_bounded(ctx, settings, fake_run):
         assert forbidden not in joined.split()
 
 
+def test_nmap_version_detection_is_opt_in(ctx, settings, fake_run):
+    record_authorization(settings, ADDRESS)
+    NmapSource().run(parse_ip_target(ADDRESS), ctx)
+    assert "-sV" not in fake_run[0][0]
+
+    ctx.options["version_detect"] = True
+    NmapSource().run(parse_ip_target(ADDRESS), ctx)
+    assert "-sV" in fake_run[1][0]
+    # Bounded even with -sV: the host timeout and retry caps stay in place.
+    command = fake_run[1][0]
+    assert "--host-timeout" in command
+    assert "-A" not in command
+
+
+def test_nmap_parses_cpe_fingerprints(ctx, settings, monkeypatch):
+    record_authorization(settings, ADDRESS)
+    xml = NMAP_XML.replace(
+        '<service name="ssh" product="OpenSSH" version="9.0"/>',
+        '<service name="ssh" product="OpenSSH" version="9.0">'
+        "<cpe>cpe:/a:openbsd:openssh:9.0</cpe></service>",
+    )
+    monkeypatch.setattr(
+        "spyglass.sources.nmap.subprocess.run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0, xml, ""),
+    )
+
+    result = NmapSource().run(parse_ip_target(ADDRESS), ctx)
+
+    assert result.data["open_ports"][0]["cpes"] == ["cpe:/a:openbsd:openssh:9.0"]
+    # Ports without service detection keep the key, empty, so consumers
+    # never branch on its presence.
+    assert result.data["open_ports"][1]["cpes"] == []
+
+
 def test_nmap_empty_scan_is_not_an_error(ctx, settings, monkeypatch):
     record_authorization(settings, ADDRESS)
     empty = NMAP_XML.replace('state="open"', 'state="closed"')
@@ -236,7 +270,7 @@ def test_sources_endpoint_reports_missing_binaries(api, monkeypatch):
     assert by_id["nmap"]["missing"] == "nmap"
     assert by_id["nuclei"]["available"] is False
     assert by_id["http"]["available"] is True
-    assert payload["summary"]["aggressive_available"] == 1
+    assert payload["summary"]["aggressive_available"] == 3
 
 
 def test_active_sources_narrows_the_plan(settings):

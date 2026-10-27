@@ -7,6 +7,25 @@ import socket
 from spyglass.models import SourceContext, SourceError, Target
 
 
+def target_host(target: Target) -> str:
+    """The host an active module is allowed to touch.
+
+    Resolves the name and refuses anything that is not globally routable, so
+    no active module can be pointed at loopback, RFC 1918, CGNAT, or any
+    other private address space — not directly, and not through a name that
+    resolves there.
+    """
+    if target.kind == "ip" and target.ip is not None:
+        if not target.ip.is_global:
+            raise SourceError(f"Refusing to touch non-public address {target.ip}")
+        return str(target.ip)
+    host = target.host if target.kind == "domain" else (target.host or target.value)
+    if not host:
+        raise SourceError("No host to probe")
+    public_addresses(host)
+    return host
+
+
 def require_authorization(ctx: SourceContext, target: Target) -> None:
     """Every active module refuses unless the gate is open for this target.
 

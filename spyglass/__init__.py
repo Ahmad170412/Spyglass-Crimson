@@ -36,6 +36,17 @@ def create_app(settings: Settings | None = None) -> Flask:
     app.config["TEMPLATES_AUTO_RELOAD"] = _debug_enabled()
     app.config["SPYGLASS_SETTINGS"] = settings or Settings.from_env(root)
     active: Settings = app.config["SPYGLASS_SETTINGS"]
+
+    if active.proxy_url:
+        # Fail at startup, not at the first run: a proxy that cannot be used
+        # must never be mistaken for a working direct connection.
+        from .config import ProxyConfigurationError
+        from .http import HttpClient
+
+        try:
+            HttpClient(proxy=active.proxy_url).close()
+        except (RuntimeError, ValueError) as exc:
+            raise ProxyConfigurationError(str(exc)) from exc
     app.extensions["spyglass_settings"] = active
     init_db(active.db_path)
     Cache(active.db_path).purge_expired()

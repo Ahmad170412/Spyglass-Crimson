@@ -4,17 +4,17 @@
 
 # Spyglass-Crimson
 
-**v1.0.0 “Crystal Pudding”** · released 2026-10-21 · [release notes](https://github.com/Ahmad170412/Spyglass-Crimson/releases/tag/v1.0.0)
+**v1.1.0 “Crimson Spectre”** · released 2026-10-27 · [release notes](https://github.com/Ahmad170412/Spyglass-Crimson/releases)
 
-**Passive OSINT for domains and IPs — 18 data sources, three bounded active modules when you ask for them.**  
+**Passive OSINT for domains and IPs — 26 data sources, five bounded active modules when you ask for them.**  
 Recon a domain or an IP address from public records alone: registration, DNS, certificate transparency, routing, historical URLs, reputation, and anonymity signals, correlated into one normalised entity graph.
 
 [![CI](https://github.com/Ahmad170412/Spyglass-Crimson/actions/workflows/ci.yml/badge.svg)](https://github.com/Ahmad170412/Spyglass-Crimson/actions)
-[![Release](https://img.shields.io/badge/release-v1.0.0-06b6d4)](https://github.com/Ahmad170412/Spyglass-Crimson/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/github/v/release/Ahmad170412/Spyglass-Crimson?sort=semver&color=06b6d4)](https://github.com/Ahmad170412/Spyglass-Crimson/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-06b6d4.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![Flask](https://img.shields.io/badge/Flask-3.0-000000?logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
-[![Tests](https://img.shields.io/badge/tests-123%20passed-06b6d4)](https://github.com/Ahmad170412/Spyglass-Crimson/actions)
+[![Tests](https://img.shields.io/badge/tests-220%20passed-06b6d4)](https://github.com/Ahmad170412/Spyglass-Crimson/actions)
 
 [**Report Bug**](https://github.com/Ahmad170412/Spyglass-Crimson/issues/new/choose) · [**Request Feature**](https://github.com/Ahmad170412/Spyglass-Crimson/issues/new/choose) · [**Ethics & Acceptable Use**](ETHICS.md)
 
@@ -24,15 +24,21 @@ Recon a domain or an IP address from public records alone: registration, DNS, ce
 
 ## About this release
 
-**v1.0.0 “Crystal Pudding”** is the first stable release of Spyglass-Crimson. It
-is a complete local application: passive recon works with no API keys, the
-optional keyed providers degrade to an explicit skip reason, and the active
-modules are gated behind recorded authorization.
+**v1.1.0 “Crimson Spectre”** builds on the first stable release of
+Spyglass-Crimson. It is a complete local application: passive recon works with no
+API keys, the optional keyed providers degrade to an explicit skip reason, and the
+active modules are gated behind recorded authorization.
 
-- **18 sources, settled scope** — 10 keyless core sources, 5 optional enrichment
-  providers, and 3 gated active modules.
+- **26 sources, settled scope** — 16 keyless core sources, 5 optional enrichment
+  providers, and 5 gated active modules. Independent sources run in parallel,
+  with derived sources (subdomains, CVE matching) fed by what the run found.
+- **Keyless CVE matching.** Version fingerprints harvested from `-sV` port scans
+  and InternetDB are matched against the NVD CVE API and ranked on a
+  Vulnerabilities card — labelled *potential, not verified*, with Template
+  checks as the verification path.
 - **Active means authorized and bounded.** The optional modules are an HTTPS probe,
-  a top-100 TCP port scan (`nmap`), and curated template checks (`nuclei`). They
+  a top-100 TCP port scan (`nmap`), curated template checks (`nuclei`), a single TLS
+  handshake, and one bounded zone-transfer attempt. They
   run only with a recorded authorization for that exact target, refuse non-public
   address space, and are capped by time, rate, and scope. Port scanning without
   authorization may be illegal — see [ETHICS.md](ETHICS.md).
@@ -42,18 +48,21 @@ modules are gated behind recorded authorization.
   on newer Python releases.
 
 Release notes and source archives live on the
-[v1.0.0 release page](https://github.com/Ahmad170412/Spyglass-Crimson/releases/tag/v1.0.0).
+[releases page](https://github.com/Ahmad170412/Spyglass-Crimson/releases).
+The counts on this page describe the current tree; what has shipped versus what
+is still unreleased is listed in the [changelog](CHANGELOG.md).
 
 ## Why Spyglass-Crimson?
 
-- **Zero-key by default** — 10 of 18 sources need no account, no API key, and no configuration. Clone, run, and it works.
-- **Passive by default, provably** — it queries *third-party* public indexes (RDAP, crt.sh, DoH resolvers, Wayback, Tor, Spamhaus). It never connects to your target unless you explicitly enable an active module, and only after you record an authorization for that exact target.
+- **Zero-key by default** — 16 of 26 sources need no account, no API key, and no configuration. Clone, run, and it works.
+- **Passive by default, provably** — it queries *third-party* public indexes (RDAP, crt.sh, DoH resolvers, Wayback, Common Crawl, passive DNS, OpenPhish, Tor, Spamhaus, GreyNoise). It never connects to your target unless you explicitly enable an active module, and only after you record an authorization for that exact target.
+- **Route it through Tor or a SOCKS5 proxy** — passive lookups follow `SPYGLASS_TOR` or `SPYGLASS_PROXY`, so nothing leaves your machine directly.
 - **Honest partial results** — every source reports `ok`, `partial`, `empty`, `not_found`, `skipped`, or `error` with a reason. A source that needs a key says *"no API key configured"* instead of silently vanishing.
 - **Keys stay off disk and off the wire** — provider keys resolve from environment → OS keyring → a `0600` fallback file, never enter SQLite, and are never returned by the API.
 - **One local app, no telemetry** — a single Flask process on `127.0.0.1`. It talks to public datasets, and to the target only when you explicitly authorize an active module.
 
 <p align="center">
-  <img src="assets/overview.png" alt="Spyglass-Crimson overview: 10 keyless core sources, 5 optional enrichment providers, and 3 gated active modules" width="820"/>
+  <img src="assets/overview.png" alt="Spyglass-Crimson overview: 16 keyless core sources, 5 optional enrichment providers, and 5 gated active modules" width="820"/>
 </p>
 
 ---
@@ -89,7 +98,7 @@ pip install -r requirements.txt
 python app.py
 ```
 
-Open <http://127.0.0.1:5000>, enter a domain or IP in the **Website** or **IP** tab, and press **Run passive recon**. No API keys required. The three active modules are opt-in and need `nmap`/`nuclei` on `PATH` — see [Installation](#installation).
+Open <http://127.0.0.1:5000>, enter a domain or IP in the **Website** or **IP** tab, and press **Run passive recon**. No API keys required. The five active modules are opt-in — `nmap` and `nuclei` need their binaries on `PATH`, the other three need nothing extra — see [Installation](#installation).
 
 ```bash
 # Or drive it from the terminal — same orchestrator, same results
@@ -148,7 +157,9 @@ Three rules shape the whole design:
 |---|---|
 | **Website recon** | Domain or public URL → registration, DNS, CT, subdomains, historical URLs |
 | **IP recon** | IPv4, IPv6, CIDR, or ASN → RDAP, routing, PTR, InternetDB, Tor exit status, Spamhaus DROP |
-| **18 registered sources** | 10 keyless core + 5 optional-key enrichment + 3 gated active modules |
+| **26 registered sources** | 16 keyless core + 5 optional-key enrichment + 5 gated active modules |
+| **Parallel execution** | Independent sources run concurrently; derived sources follow once their inputs land |
+| **CVE matching** | Versioned service fingerprints matched keyless against the NVD CVE API, ranked by severity |
 | **Normalised entities** | `hostname`, `ip`, `certificate`, `registration`, `dns`, `asn`, `host`, `enrichment` — one shape across every source |
 | **Explicit skip reasons** | Keyed sources report *why* they were skipped, never fail silently |
 | **Run history** | Every run, its per-source status, and its results persist locally and reload on page open |
@@ -163,14 +174,23 @@ Three rules shape the whole design:
 |---|---|---|
 | WHOIS / RDAP | `rdap.org` | Registration, registrar, dates, status, nameservers, DNSSEC |
 | DNS records | DoH (Cloudflare, Google) | A, AAAA, NS, MX, TXT/SPF, CAA, SOA, DMARC |
+| Passive DNS | `api.mnemonic.no` | Historical answers for the name, with first/last-seen timing |
 | Certificate logs | `crt.sh` → Cert Spotter | Certificate history, issued hostnames |
 | Subdomains | derived from CT | Unique hostnames extracted from transparency logs |
 | ASN & routing | IANA, RIPEstat | Origin ASN, announced prefix, country, registry, AS name |
 | Reverse DNS | DoH | PTR records for an address |
 | Shodan InternetDB | `internetdb.shodan.io` | Keyless ports, hostnames, tags, and CVEs |
 | Historical URLs | Wayback CDX | Archived URLs and historical hosts |
+| Common Crawl | `index.commoncrawl.org` | A second archive: URLs and hosts it crawled |
+| OpenPhish | `openphish.com` | Live phishing URLs aimed at this domain |
 | Tor exits | `check.torproject.org` | Whether an IPv4 address is a current Tor exit node |
 | Spamhaus DROP | `spamhaus.org/drop` | Hijacked and bulletproof-hosting netblocks |
+| Attack blocklists | Emerging Threats, blocklist.de | Addresses reported attacking other hosts |
+| GreyNoise | `api.greynoise.io` | Whether an address is observed scanning the internet |
+
+The five dataset-backed sources (Tor, Spamhaus, blocklists, OpenPhish, and the
+CT-derived subdomains) download one list and match it locally, so the address or
+domain you are checking is never sent to those providers.
 
 ### Enrichment sources (optional key)
 
@@ -189,16 +209,22 @@ Three rules shape the whole design:
 | HTTP probe | One HTTPS `GET` to `/` | Status code, server, content type, page title, redirect target, and which security headers are missing |
 | Port scan (`nmap`) | Top 100 TCP connect ports, one host | Open ports with service guesses; no OS detection, NSE scripts, UDP, or host-discovery sweeps |
 | Template checks (`nuclei`) | Curated, rate-limited HTTP templates, one host | Detection-only findings from `cve`, `exposure`, `misconfig`, `tech`, `headers`, and `ssl` templates |
+| TLS certificate | One TLS handshake to port 443, no request bytes | Certificate chain, subject and SANs, issuer, expiry, protocol version, cipher, and whether the chain validates |
+| Zone transfer (`AXFR`) | One query per authoritative nameserver, at most 3 servers | Whether the zone is open to anyone, and if so its records; refusal is recorded as the healthy answer |
 
-All three refuse any address that is not globally routable (loopback, RFC 1918,
+All five refuse any address that is not globally routable (loopback, RFC 1918,
 CGNAT, link-local, reserved) and refuse to run unless a recorded, unexpired
 authorization exists for that exact target — checked server-side when the plan is
 built, again at execution, and again inside each module. The HTTP probe follows no
 redirects and reads at most 64 KiB; nmap is capped at the top 100 ports and 30
 seconds; nuclei is capped at 20 requests per second, 30 seconds, 50 findings, with
 `dos`, `fuzz`, `intrusive`, `brute-force`, and `default-login` templates excluded
-and out-of-band interaction disabled. Active modules never accept CIDR or ASN
-ranges. See [ETHICS.md](ETHICS.md).
+and out-of-band interaction disabled; the TLS probe sends no application data and
+opens at most two connections; the zone transfer sends one query per nameserver
+(capped at three servers, 4 MiB, and 500 records under a single timeout). Active
+modules never accept CIDR or ASN ranges, and they always connect directly from your
+machine even when a proxy is configured — a proxy could resolve a name differently
+and defeat the private-address check. See [ETHICS.md](ETHICS.md).
 
 ---
 
@@ -272,18 +298,20 @@ Every setting has a working default. **All API keys are optional** — the tool 
 | `SPYGLASS_IPINFO_TOKEN` | No | — | Enables the IPinfo source |
 | `SPYGLASS_OTX_KEY` | No | — | Enables the OTX source |
 | `SPYGLASS_URLSCAN_KEY` | No | — | Enables the urlscan source |
-| `SPYGLASS_RUN_BUDGET` | No | `60` | Wall-clock budget per run, in seconds |
-| `SPYGLASS_SOURCE_TIMEOUT` | No | `20` | Per-source timeout, in seconds |
-| `SPYGLASS_HTTP_TIMEOUT` | No | `10` | Per-request timeout, in seconds |
+| `SPYGLASS_RUN_BUDGET` | No | `120` | Wall-clock budget per run, in seconds |
+| `SPYGLASS_SOURCE_TIMEOUT` | No | `20` | Per-request timeout for passive source lookups |
+| `SPYGLASS_HTTP_TIMEOUT` | No | `10` | Per-request timeout for datasets, key tests, and the HTTP/TLS probe |
 | `SPYGLASS_HTTP_RETRIES` | No | `1` | Retries for transient transport errors |
 | `SPYGLASS_MAX_IPS` | No | `25` | Cap on addresses sampled from a CIDR |
 | `SPYGLASS_MAX_CIDR_HOSTS` | No | `512` | Largest CIDR that will be expanded |
 | `SPYGLASS_MAX_CT_NAMES` | No | `200` | Cap on hostnames kept from CT logs |
 | `SPYGLASS_MAX_CT_CERTS` | No | `500` | Cap on certificates parsed from CT logs |
 | `SPYGLASS_MAX_WAYBACK_URLS` | No | `500` | Cap on archived URLs kept from Wayback |
+| `SPYGLASS_MAX_CC_URLS` | No | `200` | Cap on URLs kept from Common Crawl |
+| `SPYGLASS_MAX_PDNS_RECORDS` | No | `250` | Cap on passive DNS records kept per lookup |
 | `SPYGLASS_MAX_ASN_PREFIXES` | No | `100` | Cap on announced prefixes per ASN |
 | `SPYGLASS_MAX_CENSYS_LOOKUPS` | No | `10` | Credit cap on Censys lookups per run |
-| `SPYGLASS_USER_AGENT` | No | `Spyglass-Crimson/1.0.0 (passive OSINT; local tool)` | Identify yourself to upstream APIs |
+| `SPYGLASS_USER_AGENT` | No | `Spyglass-Crimson/1.1.0 (passive OSINT; local tool)` | Identify yourself to upstream APIs |
 | `SPYGLASS_DNS_TTL` | No | `3600` | DNS cache TTL, in seconds |
 | `SPYGLASS_CT_TTL` | No | `43200` | Certificate-transparency cache TTL |
 | `SPYGLASS_RDAP_TTL` | No | `86400` | RDAP cache TTL |
@@ -294,6 +322,11 @@ Every setting has a working default. **All API keys are optional** — the tool 
 | `SPYGLASS_WAYBACK_TIMEOUT` | No | `30` | Timeout for the Wayback CDX index, in seconds |
 | `SPYGLASS_TOR_TTL` | No | `3600` | Tor exit-list cache TTL |
 | `SPYGLASS_DROP_TTL` | No | `86400` | Spamhaus DROP cache TTL |
+| `SPYGLASS_CC_TTL` | No | `43200` | Common Crawl index cache TTL |
+| `SPYGLASS_PDNS_TTL` | No | `86400` | Passive DNS cache TTL |
+| `SPYGLASS_BLOCKLIST_TTL` | No | `21600` | Attack blocklist cache TTL |
+| `SPYGLASS_OPENPHISH_TTL` | No | `21600` | OpenPhish feed cache TTL |
+| `SPYGLASS_GREYNOISE_TTL` | No | `86400` | GreyNoise cache TTL; the free endpoint allows 25 lookups a day, so results are held for a day |
 | `SPYGLASS_AUTHORIZATION_TTL` | No | `30` | Default authorization lifetime, in days |
 | `SPYGLASS_NMAP_TOP_PORTS` | No | `100` | Ports scanned per nmap run (hard cap `1000`) |
 | `SPYGLASS_NMAP_TIMEOUT` | No | `30` | nmap host timeout, in seconds |
@@ -302,6 +335,9 @@ Every setting has a working default. **All API keys are optional** — the tool 
 | `SPYGLASS_MAX_NUCLEI_FINDINGS` | No | `50` | Findings recorded per nuclei run |
 | `SPYGLASS_NUCLEI_EXCLUDE_TAGS` | No | `dos,fuzz,intrusive,brute-force,default-login` | Template tags to exclude |
 | `SPYGLASS_ALLOWED_HOSTS` | No | `127.0.0.1,localhost,::1` | Host headers the dashboard accepts (DNS-rebinding guard) |
+| `SPYGLASS_PROXY` | No | — | Proxy for passive lookups: `socks5h://`, `socks5://`, `socks4://`, `http://`, or `https://` |
+| `SPYGLASS_TOR` | No | `0` | Set `1` to route passive lookups through the local Tor SOCKS port |
+| `SPYGLASS_TOR_PORT` | No | `9050` | Tor SOCKS port to use (`9150` for Tor Browser) |
 
 ```bash
 # Linux / macOS
@@ -310,6 +346,30 @@ export SPYGLASS_SHODAN_KEY="your-key"
 # Windows PowerShell
 $env:SPYGLASS_SHODAN_KEY = "your-key"
 ```
+
+### Tor and SOCKS5 proxies
+
+Passive lookups can leave through a proxy instead of your own connection. The
+setting is read at startup, and a value that cannot be used **stops the server**
+with a readable error rather than quietly falling back to a direct connection.
+
+```bash
+# Everything through the local Tor daemon (SOCKS5, names resolved remotely)
+SPYGLASS_TOR=1 python app.py
+
+# Tor Browser's SOCKS port instead of the daemon's
+SPYGLASS_TOR=1 SPYGLASS_TOR_PORT=9150 python app.py
+
+# Any other SOCKS5 or HTTP proxy, optionally with credentials
+SPYGLASS_PROXY="socks5h://user:pass@10.0.0.2:1080" python app.py
+```
+
+`socks5h://` resolves hostnames **through** the proxy, so a lookup does not leak
+from your machine; plain `socks5://` resolves locally. The `Settings → Network
+egress` panel shows the active route (never the credentials), and
+`GET /api/health` reports the same under `egress`. The five active modules always
+connect directly: routing a target probe through a proxy would let it resolve the
+name differently and defeat the private-address check.
 
 Prefer the dashboard? **Settings → Add key** stores the value in your OS keyring and never renders it back into the page.
 
@@ -369,8 +429,9 @@ curl -s -X POST http://127.0.0.1:5000/api/runs \
 ### Aggressive run (authorization required)
 
 The active modules send real traffic: one HTTPS request, a bounded top-100 TCP
-connect scan, and rate-limited template checks. Record an authorization for the
-exact target first, then ask for an aggressive run:
+connect scan, rate-limited template checks, one TLS handshake, and one bounded
+zone-transfer attempt. Record an authorization for the exact target first, then
+ask for an aggressive run:
 
 ```bash
 curl -s -X POST http://127.0.0.1:5000/api/authorizations \
@@ -383,8 +444,8 @@ curl -s -X POST http://127.0.0.1:5000/api/runs \
 ```
 
 Without a matching, unexpired record the second call returns `403`. The plan gains
-`http`, `nmap`, and `nuclei`; each records a skip reason if its binary is not
-installed. `sources` narrows the passive plan only — active modules are opt-in via
+`http`, `nmap`, `nuclei`, `tls`, and (for domains) `axfr`; each records a skip
+reason if its binary is not installed. `sources` narrows the passive plan only — active modules are opt-in via
 `aggressive`. Pass `active_sources` to run only some of them, for example
 `{"target":"example.com","aggressive":true,"active_sources":["nmap"]}`.
 The `nmap` and `nuclei` binaries are optional — install them as described in
@@ -447,7 +508,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The suite is fully mocked — `respx` intercepts HTTP and `monkeypatch` stubs the client — so **it never touches the network** and runs identically offline and in CI.
+The suite is fully mocked — `respx` intercepts HTTP and `monkeypatch` stubs the client — so **it never touches the internet** and runs identically offline and in CI. The two socket-level modules (TLS and zone transfer) are exercised against local loopback fixtures with generated certificates and fake nameservers.
 
 ```bash
 pytest -v                    # verbose
@@ -468,7 +529,12 @@ pytest -k keyed              # only the enrichment-provider tests
 | `test_active_scanners.py` | nmap and nuclei: gate, binary checks, command bounds, XML/JSONL parsing, finding cap |
 | `test_keyed_sources.py` | All five enrichment providers: happy path, rejected key, caching |
 | `test_orchestrator.py` | Planning, budget enforcement, derived sources |
-| `test_hardening.py` | Host-header guard, authorization expiry, budget cutoff, source health, provenance, CIDR aggregation |
+| `test_nvd.py` | NVD CVE matching: CPE normalisation, rate pacing, caching, lookup cap |
+| `test_archive_and_pdns.py` | Common Crawl and passive DNS: parsing, caching, truncation, target kinds |
+| `test_reputation_feeds.py` | Attack blocklists, OpenPhish, and GreyNoise: matching, degraded feeds, observations |
+| `test_tls_and_axfr.py` | TLS probe and zone transfer: gate, non-public refusal, wire parsing, refusal vs open transfer |
+| `test_proxy.py` | Tor and SOCKS5 configuration, validation, startup failure, health reporting |
+| `test_hardening.py` | Host-header guard, authorization expiry, budget cutoff, source health, provenance, CIDR aggregation, API-key redaction |
 | `test_run_api.py` | Run lifecycle through the REST API |
 | `test_storage_and_api.py` | Persistence, credentials, and API surface |
 
@@ -527,7 +593,7 @@ authorization gate will be declined.
 
 1. Fork the repository and create a branch (`git checkout -b feat/my-change`).
 2. Add or update tests for the behaviour you changed — the suite must stay green and network-free.
-3. Keep the boundary intact: `http`, `nmap`, and `nuclei` are the only modules allowed to send traffic to a target, and only through the recorded-authorization gate — no unbounded sweeps, fuzzing, or payloads.
+3. Keep the boundary intact: `http`, `nmap`, `nuclei`, `tls`, and `axfr` are the only modules allowed to send traffic to a target, and only through the recorded-authorization gate — no unbounded sweeps, fuzzing, or payloads.
 4. Run the quality gate: `pytest`.
 5. Open a pull request describing what changed and why.
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -7,6 +8,22 @@ import httpx
 
 from .cache import Cache, make_key
 from .config import VERSION
+
+# Provider keys travel in query strings (Shodan's `key`, IPinfo's `token`),
+# and httpx embeds the request URL in some error messages. Anything built
+# from an exception string must be scrubbed before it reaches a run record,
+# credential-test history, the database, or an API response.
+_SECRET_PARAM = re.compile(
+    r"(?i)\b(key|token|api_key|apikey|secret|password|auth)=([^&\s\"']+)"
+)
+_BEARER_TOKEN = re.compile(r"(?i)\b(bearer)\s+([A-Za-z0-9._~+/=-]{8,})")
+
+
+def redact_secrets(text: Any) -> str:
+    """Replace credential-bearing query parameters and bearer tokens."""
+    cleaned = str(text or "")
+    cleaned = _SECRET_PARAM.sub(lambda m: f"{m.group(1)}=<redacted>", cleaned)
+    return _BEARER_TOKEN.sub(lambda m: f"{m.group(1)} <redacted>", cleaned)
 
 
 class HttpClient:
@@ -16,16 +33,28 @@ class HttpClient:
         timeout: float = 10.0,
         user_agent: str = f"Spyglass-Crimson/{VERSION}",
         retries: int = 1,
+        proxy: str | None = None,
     ):
         self.retries = max(0, retries)
-        self._client = httpx.Client(
-            timeout=httpx.Timeout(timeout),
-            follow_redirects=True,
-            headers={
-                "User-Agent": user_agent,
-                "Accept": "application/json",
-            },
-        )
+        # An explicit proxy replaces any HTTP_PROXY/ALL_PROXY from the
+        # environment: once routing is configured, it is not overridden by
+        # ambient settings the operator never chose.
+        self.proxy = proxy
+        try:
+            self._client = httpx.Client(
+                timeout=httpx.Timeout(timeout),
+                follow_redirects=True,
+                proxy=proxy,
+                headers={
+                    "User-Agent": user_agent,
+                    "Accept": "application/json",
+                },
+            )
+        except ImportError as exc:  # socksio is optional in httpx
+            raise RuntimeError(
+                "SOCKS proxy support is missing; install it with "
+                "`pip install 'httpx[socks]'`"
+            ) from exc
 
     def close(self) -> None:
         self._client.close()
@@ -100,8 +129,9 @@ class HttpClient:
         *,
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> str:
-        response = self.get(url, params=params, headers=headers)
+        response = self.get(url, params=params, headers=headers, timeout=timeout)
         response.raise_for_status()
         return response.text
 

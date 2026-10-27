@@ -57,9 +57,15 @@ class CredentialStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(payload, encoding="utf-8")
+        # Create the temporary file 0600 from its first byte: a plain
+        # write_text() would create it under the default umask (often 0644),
+        # exposing the secrets to any local user until a follow-up chmod —
+        # and permanently, if the process dies in between.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
         try:
-            tmp.chmod(0o600)
+            tmp.chmod(0o600)  # pre-existing temp files from older versions
         except OSError:
             pass
         tmp.replace(self.path)

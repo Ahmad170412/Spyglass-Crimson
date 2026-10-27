@@ -28,6 +28,13 @@ def test_website_rejects_non_domains():
             parse_website(value)
 
 
+def test_website_names_the_problem_with_a_bad_url():
+    with pytest.raises(ValidationError, match="Only http:// and https://"):
+        parse_website("ftp://example.com")
+    with pytest.raises(ValidationError, match="credentials"):
+        parse_website("http://user:pass@example.com/")
+
+
 def test_ip_targets():
     assert parse_ip_target("104.21.48.61").kind == "ip"
     assert parse_ip_target("2606:4700:4700::1111").kind == "ip"

@@ -77,6 +77,17 @@ def parse_website(value: str) -> Target:
         raise ValidationError("Enter a domain or URL")
     host = _strip_url(raw)
     if host is None:
+        # A scheme was present but rejected: name the actual problem instead of
+        # letting it surface later as a confusing "Invalid domain label".
+        if "://" in raw:
+            scheme = raw.split("://", 1)[0].lower()
+            if scheme not in {"http", "https"}:
+                raise ValidationError(
+                    f"Only http:// and https:// URLs are supported, not {scheme}://"
+                )
+            raise ValidationError(
+                "Enter a plain domain or a valid http(s) URL (no credentials)"
+            )
         host = raw
     host = normalize_domain(host)
     try:

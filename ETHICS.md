@@ -2,8 +2,9 @@
 
 **Spyglass-Crimson is a passive open-source intelligence (OSINT) tool. It resolves and
 correlates *publicly available* data about domains, IP addresses, and autonomous systems.
-It also ships three optional active modules — an HTTPS probe, a bounded TCP port scan, and
-curated vulnerability-template checks — and those modules only run against a target you
+It also ships five optional active modules — an HTTPS probe, a bounded TCP port scan,
+curated vulnerability-template checks, a single TLS handshake, and one bounded
+zone-transfer attempt — and those modules only run against a target you
 have recorded an authorization for. Everything else is passive. That boundary is enforced
 in code, and it is enforced on purpose.**
 
@@ -41,6 +42,18 @@ The active modules are opt-in per run:
 - **Template checks** — `nuclei` with a curated, detection-oriented tag set, excluding
   `dos`, `fuzz`, `intrusive`, `brute-force`, and `default-login` templates, capped at 20
   requests per second, 30 seconds, and 50 findings, with out-of-band interaction disabled.
+- **TLS certificate probe** — one TLS handshake to port 443 and no application data at
+  all: the presented certificate, protocol version, cipher, expiry, and whether the chain
+  validates. A second handshake is made only when the first one fails validation, and only
+  so that the offending certificate can be described.
+- **Zone transfer** — one `AXFR` query per authoritative nameserver, at most three
+  servers, read until the terminating record or capped at 4 MiB and 500 records under a
+  single timeout. It does not enumerate other zones, retry, or query anything else. A
+  refusal is the normal, healthy answer.
+
+The zone-transfer attempt asks the target's **authoritative nameservers**, which are often
+operated by a third party (a registrar or hosting provider) on the target's behalf. Check
+that your authorization covers DNS operations for that domain before using it.
 
 Every active module:
 
@@ -57,8 +70,9 @@ your own risk.** The maintainers do not sanction any particular target, do not v
 authorization, and accept no responsibility for the consequences.
 
 - Do **not** use this tool to enumerate vulnerabilities for the purpose of exploitation.
-- Do **not** raise the rate, port count, timeout, or template scope to turn a bounded check
-  into a sweep, and do not remove the `-no-interactsh` or exclusion guardrails.
+- Do **not** raise the rate, port count, timeout, template scope, or record/byte caps to
+  turn a bounded check into a sweep, and do not remove the `-no-interactsh` or exclusion
+  guardrails.
 - Do **not** wrap it in automation that hammers upstream providers or the target. Respect
   rate limits and each provider's terms of service.
 
@@ -114,6 +128,6 @@ weakens these guarantees.
 ---
 
 **TL;DR:** Run it against your own infrastructure, or against targets you are explicitly
-authorized to assess. Stay passive unless you have recorded authorization — then the three
+authorized to assess. Stay passive unless you have recorded authorization — then the five
 bounded active modules are available to you at your own risk. Respect people's privacy.
 Don't be the reason this tool gets abused — you will answer for that, not us.

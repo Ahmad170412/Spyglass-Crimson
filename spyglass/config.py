@@ -3,9 +3,74 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+
+# Schemes httpx can route through. SOCKS variants need the `socksio` package,
+# which requirements.txt installs as part of `httpx[socks]`.
+PROXY_SCHEMES = {"http", "https", "socks4", "socks4a", "socks5", "socks5h"}
+
+# Where the local Tor daemon's SOCKS listener usually lives. Tor Browser uses
+# 9150 instead, so both the port and the decision are configurable.
+DEFAULT_TOR_SOCKS_PORT = 9050
+
+
+class ProxyConfigurationError(ValueError):
+    """The configured proxy cannot be used, and silently going direct is worse."""
+
+
+def validate_proxy(url: str) -> str:
+    """Return the proxy URL if it is usable, else explain what is wrong.
+
+    A proxy is a privacy decision: a typo that quietly falls back to a direct
+    connection would defeat the point, so an unusable value fails loudly at
+    startup instead of being ignored.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        raise ProxyConfigurationError("SPYGLASS_PROXY is set but empty")
+    if "://" not in raw:
+        raise ProxyConfigurationError(
+            f"Proxy '{raw}' needs a scheme, for example socks5h://127.0.0.1:9050"
+        )
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in PROXY_SCHEMES:
+        raise ProxyConfigurationError(
+            f"Unsupported proxy scheme '{parsed.scheme}' in {raw}; use one of: "
+            + ", ".join(sorted(PROXY_SCHEMES))
+        )
+    if not parsed.hostname:
+        raise ProxyConfigurationError(f"Proxy '{raw}' has no host")
+    if parsed.port is not None and not 0 < parsed.port < 65536:
+        raise ProxyConfigurationError(f"Proxy '{raw}' has an invalid port")
+    return raw
+
+
+def proxy_from_env() -> str | None:
+    """Resolve the configured egress: an explicit proxy, Tor, or direct."""
+    explicit = os.environ.get("SPYGLASS_PROXY", "").strip()
+    if explicit:
+        return validate_proxy(explicit)
+    if os.environ.get("SPYGLASS_TOR", "").strip().lower() not in {
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        try:
+            port = int(os.environ.get("SPYGLASS_TOR_PORT", str(DEFAULT_TOR_SOCKS_PORT)))
+        except ValueError:
+            raise ProxyConfigurationError("SPYGLASS_TOR_PORT must be a number") from None
+        if not 0 < port < 65536:
+            raise ProxyConfigurationError("SPYGLASS_TOR_PORT must be a valid port")
+        # socks5h: the name is resolved by the proxy, so lookups do not leak
+        # from this machine while a Tor route is in use.
+        return f"socks5h://127.0.0.1:{port}"
+    return None
 
 
 def _env_float(name: str, default: float) -> float:
@@ -47,6 +112,11 @@ class Settings:
     bootstrap_ttl: int = 86400
     tor_ttl: int = 3600
     drop_ttl: int = 86400
+    cc_ttl: int = 43200
+    pdns_ttl: int = 86400
+    blocklist_ttl: int = 21600
+    openphish_ttl: int = 21600
+    greynoise_ttl: int = 86400
     authorization_ttl_days: int = 30
     allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
     nmap_top_ports: int = 100
@@ -60,12 +130,38 @@ class Settings:
     max_ct_names: int = 200
     max_ct_certs: int = 500
     max_wayback_urls: int = 500
+    max_cc_urls: int = 200
+    max_pdns_records: int = 250
     max_asn_prefixes: int = 100
     max_censys_lookups: int = 10
-    run_budget_seconds: float = 60.0
+    # Keyless NVD matching: one request per service fingerprint, paced to the
+    # unauthenticated limit (5 per 30s), capped per run, cached between runs.
+    max_nvd_lookups: int = 6
+    # Keyless works without a key (5 req/30s → 6.1s pacing); an optional free
+    # NVD key raises the limit to 50/30s and drops the pacing to ~0.7s.
+    nvd_api_key: str | None = None
+    nvd_rate_seconds: float = 6.1
+    nvd_ttl: int = 604800
+    max_nvd_matches: int = 50
+    run_budget_seconds: float = 120.0
     source_timeout: float = 20.0
     use_keyring: bool = True
+    proxy_url: str | None = None
     api_version: str = VERSION
+
+    @property
+    def egress(self) -> dict[str, object]:
+        """What the passive sources use to reach the internet, without secrets."""
+        if not self.proxy_url:
+            return {"mode": "direct", "proxy": None, "tor": False}
+        parsed = urlsplit(self.proxy_url)
+        tor = parsed.hostname in {"127.0.0.1", "localhost"} and parsed.port in {
+            9050,
+            9150,
+        }
+        # Credentials never leave this process: show scheme, host, and port.
+        redacted = f"{parsed.scheme}://{parsed.hostname}:{parsed.port or ''}"
+        return {"mode": "proxy", "proxy": redacted.rstrip(":"), "tor": tor}
 
     @classmethod
     def from_env(cls, project_root: Path | None = None) -> "Settings":
@@ -102,6 +198,11 @@ class Settings:
             bootstrap_ttl=_env_int("SPYGLASS_BOOTSTRAP_TTL", 86400),
             tor_ttl=_env_int("SPYGLASS_TOR_TTL", 3600),
             drop_ttl=_env_int("SPYGLASS_DROP_TTL", 86400),
+            cc_ttl=_env_int("SPYGLASS_CC_TTL", 43200),
+            pdns_ttl=_env_int("SPYGLASS_PDNS_TTL", 86400),
+            blocklist_ttl=_env_int("SPYGLASS_BLOCKLIST_TTL", 21600),
+            openphish_ttl=_env_int("SPYGLASS_OPENPHISH_TTL", 21600),
+            greynoise_ttl=_env_int("SPYGLASS_GREYNOISE_TTL", 86400),
             authorization_ttl_days=_env_int("SPYGLASS_AUTHORIZATION_TTL", 30),
             allowed_hosts=tuple(
                 host.strip().lower()
@@ -124,9 +225,20 @@ class Settings:
             max_ct_names=_env_int("SPYGLASS_MAX_CT_NAMES", 200),
             max_ct_certs=_env_int("SPYGLASS_MAX_CT_CERTS", 500),
             max_wayback_urls=_env_int("SPYGLASS_MAX_WAYBACK_URLS", 500),
+            max_cc_urls=_env_int("SPYGLASS_MAX_CC_URLS", 200),
+            max_pdns_records=_env_int("SPYGLASS_MAX_PDNS_RECORDS", 250),
             max_asn_prefixes=_env_int("SPYGLASS_MAX_ASN_PREFIXES", 100),
             max_censys_lookups=_env_int("SPYGLASS_MAX_CENSYS_LOOKUPS", 10),
-            run_budget_seconds=_env_float("SPYGLASS_RUN_BUDGET", 60.0),
+            max_nvd_lookups=_env_int("SPYGLASS_MAX_NVD_LOOKUPS", 6),
+            nvd_api_key=os.environ.get("SPYGLASS_NVD_API_KEY") or None,
+            nvd_rate_seconds=_env_float(
+                "SPYGLASS_NVD_RATE",
+                0.7 if os.environ.get("SPYGLASS_NVD_API_KEY") else 6.1,
+            ),
+            nvd_ttl=_env_int("SPYGLASS_NVD_TTL", 604800),
+            max_nvd_matches=_env_int("SPYGLASS_MAX_NVD_MATCHES", 50),
+            run_budget_seconds=_env_float("SPYGLASS_RUN_BUDGET", 120.0),
             source_timeout=_env_float("SPYGLASS_SOURCE_TIMEOUT", 20.0),
             use_keyring=_env_bool("SPYGLASS_KEYRING", True),
+            proxy_url=proxy_from_env(),
         )

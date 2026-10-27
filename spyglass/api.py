@@ -7,6 +7,7 @@ from flask import Blueprint, current_app, jsonify, request
 from .cache import cache_stats
 from .config import Settings
 from .credentials import CredentialStore, PROVIDERS
+from .http import redact_secrets
 from .db import (
     counts,
     db_ok,
@@ -62,6 +63,12 @@ def health():
         "sources_registered": len(list(all_meta())),
         "counts": counts(settings.db_path) if healthy else {},
         "cache": cache_stats(settings.db_path) if healthy else {"entries": 0, "live": 0},
+        "egress": {
+            **settings.egress,
+            # The active modules always connect directly; say so where the
+            # routing is displayed rather than only in the README.
+            "active_modules": "direct",
+        },
     }
     return jsonify(payload), (200 if healthy else 503)
 
@@ -131,6 +138,20 @@ def _settings_obj() -> Settings:
     return _settings()
 
 
+def _normalize_authorization_target(value: str) -> str:
+    """Normalise a target the same way a run does, so the gate compares like
+    with like: ``https://example.com/path`` and ``example.com`` must resolve to
+    one authorization rather than two.
+    """
+    try:
+        return parse_target(value).value
+    except ValidationError:
+        try:
+            return parse_website(value).value
+        except ValidationError:
+            return value
+
+
 @bp.post("/runs")
 def create_run_endpoint():
     body = request.get_json(silent=True) or {}
@@ -142,6 +163,9 @@ def create_run_endpoint():
         return jsonify({"error": "aggressive must be a boolean"}), 400
     sources = body.get("sources")
     active_sources = body.get("active_sources")
+    options = body.get("options")
+    if options is not None and not isinstance(options, dict):
+        return jsonify({"error": "options must be an object"}), 400
 
     if layer not in (None, "core", "enrichment"):
         return jsonify({"error": "layer must be core, enrichment, or omitted"}), 400
@@ -209,8 +233,12 @@ def create_run_endpoint():
             active_sources=(
                 list(active_sources) if active_sources is not None else None
             ),
+            options=options,
         )
     except ValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except ValueError as exc:
+        # Rejected run options (unknown key, wrong type) are caller errors.
         return jsonify({"error": str(exc)}), 400
     except PermissionError as exc:
         return jsonify({"error": str(exc), "target": target.value}), 403
@@ -333,6 +361,9 @@ def test_credential(provider: str):
     finally:
         close_context(ctx)
 
+    # Fixed provider messages carry no secrets, but an escaped exception can
+    # embed the keyed request URL — scrub before storing or returning it.
+    message = redact_secrets(message)
     _record_credential_test(settings, provider, ok, message)
     return jsonify({"provider": provider, "ok": ok, "message": message})
 
@@ -364,15 +395,7 @@ def create_authorization():
     if not target_value:
         return jsonify({"error": "target is required"}), 400
 
-    # Normalise the same way a run does, so the gate compares like with like
-    # (https://example.com/path and example.com must be the same authorization).
-    try:
-        target_value = parse_target(target_value).value
-    except ValidationError:
-        try:
-            target_value = parse_website(target_value).value
-        except ValidationError:
-            pass
+    target_value = _normalize_authorization_target(target_value)
     from .orchestrator import record_authorization
 
     ttl_days = body.get("ttl_days")
@@ -417,5 +440,9 @@ def list_authorizations():
 def aggressive_gate():
     settings = _settings_obj()
     target_value = (request.args.get("target") or "").strip()
+    # Callers pass whatever they typed — a URL, an AS number, a host:port — so
+    # normalise before consulting the gate or it answers false for a target
+    # that is in fact authorized.
+    target_value = _normalize_authorization_target(target_value) if target_value else ""
     allowed = gate_allows_aggressive(settings, target_value) if target_value else False
     return jsonify({"target": target_value, "allowed": allowed})

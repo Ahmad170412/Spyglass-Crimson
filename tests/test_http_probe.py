@@ -56,6 +56,107 @@ def test_probe_normalizes_response(ctx, settings, public_dns):
 
 
 @respx.mock
+def test_probe_scores_posture_findings(ctx, settings, public_dns):
+    """The one probe response yields severity-ranked posture findings."""
+    record_authorization(settings, "example.com")
+    respx.get("https://example.com/").mock(
+        return_value=httpx.Response(
+            200,
+            html="<html><head><title>Example</title></head></html>",
+            headers={
+                "server": "nginx/1.18.0",
+                "set-cookie": "sid=abc123; Path=/",
+            },
+        )
+    )
+
+    result = HttpProbeSource().run(parse_website("example.com"), ctx)
+
+    audit = {item["id"]: item for item in result.data["audit"]}
+    assert audit["strict-transport-security"]["severity"] == "medium"
+    assert audit["content-security-policy"]["severity"] == "medium"
+    assert audit["x-frame-options"]["severity"] == "low"
+    assert audit["x-content-type-options"]["severity"] == "low"
+    assert audit["server-version"]["severity"] == "info"
+    assert audit["cookie-flags"]["severity"] == "medium"
+    assert "without Secure" in audit["cookie-flags"]["detail"]
+    # Cookie flags are audited; values never leave the probe.
+    assert "abc123" not in str(result.data)
+    assert result.data["cookie_count"] == 1
+
+
+@respx.mock
+def test_probe_audit_is_empty_when_headers_are_present(ctx, settings, public_dns):
+    record_authorization(settings, "example.com")
+    respx.get("https://example.com/").mock(
+        return_value=httpx.Response(
+            200,
+            html="<html><head><title>Example</title></head></html>",
+            headers={
+                "server": "nginx",
+                "strict-transport-security": "max-age=31536000",
+                "content-security-policy": "default-src 'self'",
+                "x-frame-options": "DENY",
+                "x-content-type-options": "nosniff",
+                "referrer-policy": "no-referrer",
+                "permissions-policy": "geolocation=()",
+                "set-cookie": "sid=abc123; Path=/; Secure; HttpOnly",
+            },
+        )
+    )
+
+    result = HttpProbeSource().run(parse_website("example.com"), ctx)
+    assert result.data["missing_security_headers"] == []
+    assert result.data["audit"] == []
+
+
+def test_http_audit_becomes_observations(settings):
+    from spyglass.db import init_db, insert_run
+    from spyglass.orchestrator import extract_entities
+
+    init_db(settings.db_path)
+    insert_run(settings.db_path, "probe", "example.com", "domain", "passive")
+    results = [
+        {
+            "source": "http",
+            "status": "ok",
+            "record_count": 1,
+            "data": {
+                "host": "example.com",
+                "status_code": 200,
+                "title": "Example",
+                "server": "nginx/1.18.0",
+                "missing_security_headers": ["content-security-policy"],
+                "audit": [
+                    {
+                        "id": "content-security-policy",
+                        "severity": "medium",
+                        "title": "Content-Security-Policy missing",
+                        "detail": "No policy restricts origins.",
+                    },
+                    {
+                        "id": "server-version",
+                        "severity": "info",
+                        "title": "Server discloses its version",
+                        "detail": "Server header: nginx/1.18.0",
+                    },
+                ],
+            },
+        }
+    ]
+
+    extract_entities(settings, "probe", parse_website("example.com"), results)
+
+    by_title = {
+        item["title"]: item for item in list_observations(settings.db_path, "probe")
+    }
+    csp = by_title["Content-Security-Policy missing on example.com"]
+    assert csp["severity"] == "medium"
+    version = by_title["Server discloses its version on example.com"]
+    assert version["severity"] == "info"
+
+
+@respx.mock
 def test_probe_does_not_follow_redirects(ctx, settings, public_dns):
     record_authorization(settings, "example.com")
     respx.get("https://example.com/").mock(
@@ -119,7 +220,7 @@ def test_aggressive_run_sends_one_request_and_records_surface(ctx, settings, pub
         settings, "example.com", mode="website", layer="aggressive", aggressive=True
     )
     assert created["plan"][0] == "http"
-    assert set(created["plan"]) == {"http", "nmap", "nuclei"}
+    assert set(created["plan"]) == {"http", "nmap", "nuclei", "tls", "axfr"}
 
     route = respx.get("https://example.com/").mock(
         return_value=httpx.Response(
@@ -148,7 +249,7 @@ def test_expired_authorization_blocks_the_probe_at_execution(settings):
         settings, "example.com", mode="website", layer="aggressive", aggressive=True
     )
     assert created["plan"][0] == "http"
-    assert set(created["plan"]) == {"http", "nmap", "nuclei"}
+    assert set(created["plan"]) == {"http", "nmap", "nuclei", "tls", "axfr"}
 
     with connect(settings.db_path) as conn:
         conn.execute(

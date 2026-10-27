@@ -4,6 +4,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from concurrent.futures import as_completed
 from datetime import datetime, timezone
 from typing import Any
 
@@ -12,21 +13,20 @@ from .config import Settings
 from .credentials import CredentialStore
 from .db import (
     connect,
+    finish_source_run,
     insert_entity,
     insert_observation,
     insert_source_run,
     get_run,
+    mark_source_running,
     record_source_health,
     update_run_status,
 )
-from .http import HttpClient
+from .http import HttpClient, redact_secrets
 from .models import SourceContext, SourceError, Target
+from .sources.nvd import NvdSource
 from .sources.registry import META_BY_ID, get_source, sources_for
 from .validation import expand_network
-
-# Core sources that depend on an earlier source's output. The orchestrator
-# runs independent sources first, then fills in dependants with derived data.
-DERIVED_SOURCES = {"subdomains"}
 
 # Sources that send traffic to the target. Planned only after the gate opens,
 # and re-checked at execution time. Derived from the registry so a new active
@@ -35,8 +35,29 @@ AGGRESSIVE_SOURCES = {
     meta.id for meta in META_BY_ID.values() if meta.layer == "aggressive"
 }
 
+# Core sources that depend on an earlier source's output. The orchestrator
+# runs independent sources first, then fills in dependants with derived data.
+DERIVED_SOURCES = {"subdomains", "nvd"}
+
+# How many sources may run at the same time. Every source is I/O-bound
+# (one upstream HTTP call, or a local subprocess), so a small pool turns a
+# sequential checklist into one round-trip while keeping upstream politeness.
+MAX_PARALLEL_SOURCES = 8
+
 # Sources that operate on one address at a time when the target is a range.
-PER_IP_SOURCES = {"asn", "internetdb", "ptr", "tor", "spamhaus"}
+# Only local-match datasets belong here: fetching one list and matching
+# addresses against it costs nothing extra per address.
+PER_IP_SOURCES = {"asn", "internetdb", "ptr", "tor", "spamhaus", "blocklists"}
+
+# Sources that query an upstream API once per address. Sampling a range would
+# multiply their quota cost, so they record a skip reason instead. Every other
+# source that does not accept the target's kind is skipped generically by the
+# same rule in run_sources().
+RANGE_SKIP_REASONS = {
+    "censys": "Censys lookups are capped; not run for a range",
+    "passivedns": "Passive DNS is queried per address; not run for a range",
+    "greynoise": "GreyNoise is quota-limited; not run for a range",
+}
 
 # Sources that are always worth including once a key exists, even when the
 # caller narrows the plan with an explicit source list.
@@ -201,8 +222,16 @@ def run_sources(
     target: Target,
     plan: list[str],
     budget_seconds: float,
+    options: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Execute the plan, honoring the run budget. Returns source-run records."""
+    """Execute the plan in parallel, honoring the run budget.
+
+    Independent sources run concurrently in a small pool — they are all
+    I/O-bound upstream lookups, so a sequential checklist is pure waiting.
+    Each source keeps its own timeout and its half-budget ceiling, so one
+    hung upstream still cannot stretch the run. Derived sources (subdomains,
+    NVD matching) run last, fed by whatever the independent sources found.
+    """
     ctx = SourceContext(
         settings=settings,
         cache=Cache(settings.db_path),
@@ -210,7 +239,9 @@ def run_sources(
             timeout=settings.source_timeout,
             user_agent=settings.user_agent,
             retries=settings.http_retries,
+            proxy=settings.proxy_url,
         ),
+        options=dict(options or {}),
     )
     creds = CredentialStore(
         settings.credentials_path, use_keyring=settings.use_keyring
@@ -221,196 +252,306 @@ def run_sources(
     derived: dict[str, Any] = {}
 
     try:
+        # Pass 1: decide, without touching the network, what each planned
+        # source will do — run it, or record why it cannot.
+        runnable: list[dict[str, Any]] = []
+        deferred: list[str] = []
         for source_id in plan:
-            elapsed = time.monotonic() - budget_start
-            if elapsed >= budget_seconds:
-                _record_skipped(settings, run_id, source_id, "run budget exhausted")
-                results.append({"source": source_id, "status": "skipped"})
-                continue
-
             meta = META_BY_ID.get(source_id)
             if meta is None:
                 continue
 
-            if meta.layer == "aggressive" and not gate_allows_aggressive(
+            reason = None
+            # Per-address sources act on CIDR targets one address at a time;
+            # the target's own kind ("cidr") would fail their accepts check.
+            per_ip = target.kind == "cidr" and source_id in PER_IP_SOURCES
+            if time.monotonic() - budget_start >= budget_seconds:
+                reason = "run budget exhausted"
+            elif meta.layer == "aggressive" and not gate_allows_aggressive(
                 settings, target.value
             ):
                 reason = "authorization required for aggressive sources"
-                _record_skipped(settings, run_id, source_id, reason)
-                results.append({"source": source_id, "status": "skipped", "error": reason})
-                continue
-
-            if meta.requires_key and not configured.get(ENRICHMENT_PROVIDERS.get(source_id, source_id)):
+            elif meta.requires_key and not configured.get(
+                ENRICHMENT_PROVIDERS.get(source_id, source_id)
+            ):
                 reason = "no API key configured"
+            elif source_id in DERIVED_SOURCES:
+                deferred.append(source_id)
+                continue
+            elif not per_ip and not get_source(source_id).accepts_target(target):
+                reason = RANGE_SKIP_REASONS.get(source_id) if target.kind == "cidr" else None
+                reason = reason or f"{meta.label} does not accept {target.kind} targets"
+
+            if reason is not None:
                 _record_skipped(settings, run_id, source_id, reason)
                 results.append({"source": source_id, "status": "skipped", "error": reason})
                 continue
 
+            if per_ip:
+                ips, note = _select_ips(target, settings)
+                if not ips:
+                    reason = "no addresses to sample"
+                    _record_skipped(settings, run_id, source_id, reason)
+                    results.append(
+                        {"source": source_id, "status": "skipped", "error": reason}
+                    )
+                    continue
+                runnable.append(
+                    {"source_id": source_id, "kind": "per_ip", "ips": ips, "note": note}
+                )
+            else:
+                runnable.append({"source_id": source_id, "kind": "single"})
+
+        # Pass 2: run the independent sources concurrently. Every task starts
+        # marked "running" so the dashboard shows real in-flight work instead
+        # of inferring it from plan order.
+        records: dict[str, dict[str, Any]] = {}
+        if runnable:
+            workers = max(1, min(MAX_PARALLEL_SOURCES, len(runnable)))
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="src")
+            futures = {}
+            try:
+                for task in runnable:
+                    remaining = budget_seconds - (time.monotonic() - budget_start)
+                    if remaining <= 0:
+                        source_id = task["source_id"]
+                        reason = "run budget exhausted"
+                        _record_skipped(settings, run_id, source_id, reason)
+                        records[source_id] = {
+                            "source": source_id, "status": "skipped", "error": reason
+                        }
+                        continue
+                    task["allowance"] = min(remaining, budget_seconds / 2.0)
+                    task["row_id"] = mark_source_running(
+                        settings.db_path, run_id, task["source_id"]
+                    )
+                    futures[
+                        pool.submit(_execute_task, task, settings, run_id, ctx, target)
+                    ] = task
+                for future in as_completed(futures):
+                    task = futures[future]
+                    try:
+                        record = future.result()
+                    except Exception as exc:  # noqa: BLE001 - task already guards; belt and braces
+                        record = _task_crashed(settings, run_id, task, exc)
+                    records[task["source_id"]] = record
+                    _harvest(task["source_id"], record, derived)
+            finally:
+                # Abandon stragglers rather than join them: each task's own
+                # allowance already bounded it, and waiting would let one hung
+                # upstream hold the whole run open.
+                pool.shutdown(wait=False, cancel_futures=True)
+        results.extend(
+            records[task["source_id"]]
+            for task in runnable
+            if task["source_id"] in records
+        )
+
+        # Pass 3: derived sources, fed by what the independent sources found.
+        for source_id in deferred:
+            if time.monotonic() - budget_start >= budget_seconds:
+                reason = "run budget exhausted"
+                _record_skipped(settings, run_id, source_id, reason)
+                results.append({"source": source_id, "status": "skipped", "error": reason})
+                continue
             if source_id == "subdomains":
                 names = derived.get("hostnames") or []
                 _record_subdomains(settings, run_id, names, results)
-                continue
-
-            effective_target = target
-            if target.kind == "cidr" and source_id in PER_IP_SOURCES:
-                ips, note = _select_ips(target, settings)
-                if not ips:
-                    _record_skipped(settings, run_id, source_id, "no addresses to sample")
-                    results.append({"source": source_id, "status": "skipped"})
-                    continue
-                _run_per_ip(
-                    settings, run_id, source_id, ips, note, budget_seconds, budget_start, results
+            elif source_id == "nvd":
+                _record_nvd(
+                    settings, run_id, target, derived.get("fingerprints") or [],
+                    ctx, budget_seconds, budget_start, results,
                 )
-                continue
-
-            if source_id == "censys" and target.kind == "cidr":
-                _record_skipped(
-                    settings, run_id, source_id, "Censys lookups are capped; not run for a range"
-                )
-                results.append({"source": source_id, "status": "skipped"})
-                continue
-
-            record = _run_single(
-                settings, run_id, source_id, effective_target, ctx, budget_seconds, budget_start
-            )
-            if record is not None:
-                results.append(record)
-                _harvest(source_id, record, derived)
     finally:
         ctx.http.close()
 
     return results
 
 
-def _run_single(
+def _execute_task(
+    task: dict[str, Any],
     settings: Settings,
     run_id: str,
+    ctx: SourceContext,
+    target: Target,
+) -> dict[str, Any]:
+    """Run one source on a worker thread and persist its outcome.
+
+    The per-source allowance is enforced here: on timeout the inner worker is
+    abandoned rather than joined, so one hung upstream cannot hold the run —
+    or the pool slot — past its allowance.
+    """
+    source_id = task["source_id"]
+    row_id = task["row_id"]
+    started = time.monotonic()
+
+    def finish(
+        status: str,
+        *,
+        record_count: int = 0,
+        error: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        duration_ms = int((time.monotonic() - started) * 1000)
+        finish_source_run(
+            settings.db_path, row_id, status,
+            record_count=record_count, error=error, data=data, duration_ms=duration_ms,
+        )
+        healthy = status in {"ok", "empty", "not_found", "partial"}
+        record_source_health(
+            settings.db_path, source_id,
+            "ok" if healthy else "error",
+            latency_ms=duration_ms,
+            error=None if healthy else (error or status),
+        )
+        record: dict[str, Any] = {
+            "source": source_id,
+            "status": status,
+            "record_count": record_count,
+            "duration_ms": duration_ms,
+        }
+        if data is not None:
+            record["data"] = data
+        if error is not None:
+            record["error"] = error
+        return record
+
+    if task["kind"] == "per_ip":
+        return _run_per_ip(
+            settings, run_id, task, ctx, deadline=started + task["allowance"]
+        )
+
+    outcome = _run_single(source_id, target, ctx, task["allowance"])
+    return finish(
+        outcome["status"],
+        record_count=outcome.get("record_count", 0),
+        error=outcome.get("error"),
+        data=outcome.get("data"),
+    )
+
+
+def _task_crashed(
+    settings: Settings, run_id: str, task: dict[str, Any], exc: Exception
+) -> dict[str, Any]:
+    """Last-resort handler: a task that failed outside its own error paths."""
+    source_id = task["source_id"]
+    error = f"{source_id} failed: {redact_secrets(str(exc))}"
+    try:
+        finish_source_run(settings.db_path, task["row_id"], "error", error=error)
+    except Exception:  # noqa: BLE001 - the run must survive its own bookkeeping
+        pass
+    return {"source": source_id, "status": "error", "error": error}
+
+
+def _run_single(
     source_id: str,
     target: Target,
     ctx: SourceContext,
-    budget_seconds: float,
-    budget_start: float,
-    *,
-    persist: bool = True,
-) -> dict[str, Any] | None:
-    """Run one source under the remaining budget.
+    allowance: float,
+) -> dict[str, Any]:
+    """Run one source with its own timeout. Never raises, never writes.
 
-    The budget is checked *before* the work starts. On timeout the worker is
-    abandoned rather than joined: waiting for it would block the run and let a
-    hung upstream defeat the budget entirely. The abandoned thread is bounded
-    by its own HTTP timeout.
+    No single source may take more than its allowance — half of the *total*
+    budget — because one hung upstream would otherwise consume everything.
+    On timeout the worker is abandoned rather than joined: waiting would
+    block the run and let a hung upstream defeat the budget entirely. The
+    abandoned thread is bounded by its own HTTP timeout.
     """
-    remaining = budget_seconds - (time.monotonic() - budget_start)
-    if remaining <= 0:
-        reason = "run budget exhausted"
-        if persist:
-            insert_source_run(settings.db_path, run_id, source_id, "skipped", error=reason)
-        return {"source": source_id, "status": "skipped", "error": reason}
-
     source = get_source(source_id)
     started = time.monotonic()
     pool = ThreadPoolExecutor(max_workers=1)
     future = pool.submit(source.run, target, ctx)
     try:
-        result = future.result(timeout=remaining)
+        result = future.result(timeout=allowance)
     except FutureTimeout:
         future.cancel()
-        duration_ms = int((time.monotonic() - started) * 1000)
-        error = f"{source_id} timed out after {remaining:.1f}s"
-        if persist:
-            insert_source_run(settings.db_path, run_id, source_id, "error", error=error, duration_ms=duration_ms)
-            record_source_health(settings.db_path, source_id, "error", latency_ms=duration_ms, error=error)
-        return {"source": source_id, "status": "error", "error": error, "duration_ms": duration_ms}
+        return {
+            "status": "error",
+            "error": f"{source_id} timed out after {allowance:.1f}s",
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        }
     except SourceError as exc:
-        duration_ms = int((time.monotonic() - started) * 1000)
-        if persist:
-            insert_source_run(settings.db_path, run_id, source_id, "error", error=str(exc), duration_ms=duration_ms)
-            record_source_health(settings.db_path, source_id, "error", latency_ms=duration_ms, error=str(exc))
-        return {"source": source_id, "status": "error", "error": str(exc), "duration_ms": duration_ms}
+        return {
+            "status": "error",
+            "error": redact_secrets(str(exc)),
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        }
     except Exception as exc:  # noqa: BLE001 - a single source must never kill the run
-        duration_ms = int((time.monotonic() - started) * 1000)
-        error = f"{source_id} failed: {exc}"
-        if persist:
-            insert_source_run(settings.db_path, run_id, source_id, "error", error=error, duration_ms=duration_ms)
-            record_source_health(settings.db_path, source_id, "error", latency_ms=duration_ms, error=error)
-        return {"source": source_id, "status": "error", "error": error, "duration_ms": duration_ms}
+        return {
+            "status": "error",
+            "error": redact_secrets(f"{source_id} failed: {exc}"),
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        }
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    duration_ms = int((time.monotonic() - started) * 1000)
-    if persist:
-        insert_source_run(
-            settings.db_path,
-            run_id,
-            source_id,
-            result.status,
-            record_count=result.record_count,
-            data=result.data,
-            duration_ms=duration_ms,
-        )
-        record_source_health(
-            settings.db_path,
-            source_id,
-            "ok" if result.status in {"ok", "empty", "not_found", "partial"} else "error",
-            latency_ms=duration_ms,
-            error=None if result.status in {"ok", "empty", "not_found", "partial"} else result.status,
-        )
     return {
-        "source": source_id,
         "status": result.status,
         "record_count": result.record_count,
-        "duration_ms": duration_ms,
         "data": result.data,
+        "duration_ms": int((time.monotonic() - started) * 1000),
     }
-
 
 def _run_per_ip(
     settings: Settings,
     run_id: str,
-    source_id: str,
-    ips: list[str],
-    note: dict[str, Any],
-    budget_seconds: float,
-    budget_start: float,
-    results: list[dict[str, Any]],
-) -> None:
-    ctx = SourceContext(
-        settings=settings,
-        cache=Cache(settings.db_path),
-        http=HttpClient(
-            timeout=settings.source_timeout,
-            user_agent=settings.user_agent,
-            retries=settings.http_retries,
-        ),
-    )
+    task: dict[str, Any],
+    ctx: SourceContext,
+    *,
+    deadline: float,
+) -> dict[str, Any]:
+    """Run one source across sampled addresses of a range, by deadline.
+
+    One row per source, not one per sampled address: the plan's source count
+    should reflect the plan, not the size of the range. Each address gets a
+    share of the time left, so a hung address cannot consume the whole sample.
+    """
+    source_id = task["source_id"]
+    ips: list[str] = task["ips"]
+    note: dict[str, Any] = task["note"]
+    row_id = task["row_id"]
+    started = time.monotonic()
     ok = 0
     errors = 0
     collected: list[dict[str, Any]] = []
     error_messages: list[str] = []
-    try:
-        for address in ips:
-            if time.monotonic() - budget_start >= budget_seconds:
-                break
-            ip_target = Target(kind="ip", value=address, raw=address, ip=_ip(address))
-            record = _run_single(
-                settings, run_id, source_id, ip_target, ctx,
-                budget_seconds, budget_start, persist=False,
-            )
-            if record is None:
-                continue
-            if record.get("status") in {"ok", "empty", "not_found", "partial"}:
-                ok += 1
-                if record.get("data"):
-                    collected.append(record["data"])
-            else:
-                errors += 1
-                if record.get("error"):
-                    error_messages.append(str(record["error"]))
-    finally:
-        ctx.http.close()
 
+    for index, address in enumerate(ips):
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0:
+            break
+        # Fair share of the time left, with a floor so a single address still
+        # gets a real chance; the deadline is the hard bound either way.
+        left = len(ips) - index
+        allowance = min(remaining, max(remaining / left, 1.0))
+        ip_target = Target(kind="ip", value=address, raw=address, ip=_ip(address))
+        record = _run_single(source_id, ip_target, ctx, allowance)
+        if record.get("status") in {"ok", "empty", "not_found", "partial"}:
+            ok += 1
+            if record.get("data"):
+                collected.append(record["data"])
+        else:
+            errors += 1
+            if record.get("error"):
+                error_messages.append(str(record["error"]))
+
+    duration_ms = int((time.monotonic() - started) * 1000)
     status = "ok" if ok else ("error" if errors else "empty")
-    summary = {
+    error = "; ".join(error_messages) if error_messages and not ok else None
+    finish_source_run(
+        settings.db_path, row_id, status,
+        record_count=ok, error=error,
+        data={"note": note, "sampled": len(ips), "results": collected},
+        duration_ms=duration_ms,
+    )
+    record_source_health(
+        settings.db_path, source_id,
+        "ok" if ok else "error",
+        latency_ms=duration_ms,
+        error=None if ok else (error or "no addresses answered"),
+    )
+    return {
         "source": source_id,
         "status": status,
         "record_count": ok,
@@ -418,31 +559,27 @@ def _run_per_ip(
         "errors": errors,
         "note": note,
         "results": collected,
+        "duration_ms": duration_ms,
     }
-    # One row per source, not one per sampled address: the plan's source count
-    # should reflect the plan, not the size of the range.
-    insert_source_run(
-        settings.db_path,
-        run_id,
-        source_id,
-        status,
-        record_count=ok,
-        error="; ".join(error_messages) if error_messages and not ok else None,
-        data={"note": note, "sampled": len(ips), "results": collected},
-    )
-    record_source_health(
-        settings.db_path,
-        source_id,
-        "ok" if ok else "error",
-        error=None if ok else ("; ".join(error_messages) or "no addresses answered"),
-    )
-    results.append(summary)
 
 
 def _ip(address: str):
     import ipaddress
 
     return ipaddress.ip_address(address)
+
+
+def _hostname_like(value: str) -> bool:
+    """Dotted, unquoted, and not an address: safe to record as a hostname."""
+    if not value or len(value) > 253 or " " in value or "/" in value or "." not in value:
+        return False
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return True
+    return False
 
 
 def _record_subdomains(
@@ -453,7 +590,7 @@ def _record_subdomains(
             settings.db_path, run_id, "subdomains", "empty", record_count=0,
             error="no certificate hostnames to derive from",
         )
-        results.append({"source": "subdomains", "status": "empty", "record_count": 0})
+        results.append({"source": "subdomains", "status": "empty", "record_count": 0, "error": "no certificate hostnames to derive from"})
         return
     seen: set[str] = set()
     unique = []
@@ -475,16 +612,119 @@ def _record_skipped(settings: Settings, run_id: str, source_id: str, reason: str
     insert_source_run(settings.db_path, run_id, source_id, "skipped", error=reason)
 
 
+def _record_nvd(
+    settings: Settings,
+    run_id: str,
+    target: Target,
+    fingerprints: list[dict[str, Any]],
+    ctx: SourceContext,
+    budget_seconds: float,
+    budget_start: float,
+    results: list[dict[str, Any]],
+) -> None:
+    """Derived source: match harvested CPE fingerprints against the NVD.
+
+    Marked "running" while it paces through its lookups — it can take longer
+    than the parallel phase when the cache is cold.
+    """
+    row_id = mark_source_running(settings.db_path, run_id, "nvd")
+    started = time.monotonic()
+    if started - budget_start >= budget_seconds:
+        finish_source_run(
+            settings.db_path, row_id, "skipped", error="run budget exhausted",
+            duration_ms=0,
+        )
+        results.append(
+            {"source": "nvd", "status": "skipped", "error": "run budget exhausted"}
+        )
+        return
+
+    status = "error"
+    data: dict[str, Any] | None = None
+    error: str | None = None
+    count = 0
+    try:
+        result = NvdSource().match(
+            ctx, fingerprints, deadline=budget_start + budget_seconds
+        )
+        status, data, count = result.status, result.data, result.record_count
+    except SourceError as exc:
+        error = str(exc)
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    finish_source_run(
+        settings.db_path, row_id, status,
+        record_count=count, error=error, data=data, duration_ms=duration_ms,
+    )
+    healthy = status in {"ok", "empty", "not_found", "partial"}
+    record_source_health(
+        settings.db_path, "nvd",
+        "ok" if healthy else "error",
+        latency_ms=duration_ms,
+        error=None if healthy else error,
+    )
+    record: dict[str, Any] = {
+        "source": "nvd",
+        "status": status,
+        "record_count": count,
+        "duration_ms": duration_ms,
+    }
+    if data is not None:
+        record["data"] = data
+    if error is not None:
+        record["error"] = error
+    results.append(record)
+
+
 def _harvest(source_id: str, record: dict[str, Any], derived: dict[str, Any]) -> None:
     """Capture cross-source outputs the orchestrator feeds into later steps."""
     data = record.get("data")
-    if not isinstance(data, dict):
-        return
-    if source_id == "ct":
-        names = data.get("hostnames") or []
-        if names:
-            derived["hostnames"] = names
+    if isinstance(data, dict):
+        if source_id == "ct":
+            names = data.get("hostnames") or []
+            if names:
+                derived["hostnames"] = names
+        _harvest_fingerprints(source_id, data, derived)
+    # Per-IP sources aggregate one payload per sampled address under
+    # "results"; each address can contribute its own service fingerprints.
+    payloads = record.get("results")
+    if isinstance(payloads, list):
+        for payload in payloads:
+            if isinstance(payload, dict):
+                _harvest_fingerprints(source_id, payload, derived)
     return
+
+
+def _harvest_fingerprints(
+    source_id: str, data: dict[str, Any], derived: dict[str, Any]
+) -> None:
+    """Collect CPE fingerprints for the derived NVD CVE matcher."""
+    fingerprints = derived.setdefault("fingerprints", [])
+    seen: set[str] = derived.setdefault("_fingerprint_seen", set())
+
+    def add(item: dict[str, Any]) -> None:
+        if item["cpe"] in seen:
+            return
+        seen.add(item["cpe"])
+        fingerprints.append(item)
+
+    if source_id == "nmap":
+        for port in data.get("open_ports") or []:
+            if not isinstance(port, dict):
+                continue
+            for cpe in port.get("cpes") or []:
+                if cpe:
+                    add({
+                        "cpe": str(cpe),
+                        "port": port.get("port"),
+                        "product": port.get("product"),
+                        "version": port.get("version"),
+                        "origin": "nmap",
+                    })
+    elif source_id == "internetdb":
+        for cpe in data.get("cpes") or []:
+            if cpe:
+                add({"cpe": str(cpe), "port": None, "origin": "internetdb"})
 
 
 def extract_entities(
@@ -621,6 +861,72 @@ def extract_entities(
                     data={"matches": matches},
                 )
 
+        elif source_id == "passivedns":
+            # Historical answers extend the entity graph: addresses this name
+            # used before, and names that resolved here.
+            for address in data.get("observed_ips") or []:
+                ips.add(str(address))
+            for record in data.get("records") or []:
+                if not isinstance(record, dict):
+                    continue
+                if record.get("rrtype") not in {"cname", "ptr", "ns", "mx"}:
+                    continue
+                answer = str(record.get("answer") or "").lower().rstrip(".")
+                if _hostname_like(answer):
+                    hosts.add(answer)
+
+        elif source_id == "commoncrawl":
+            for archived_host in data.get("hosts") or []:
+                hosts.add(str(archived_host).lower().rstrip("."))
+
+        elif source_id == "openphish":
+            matched = [str(url) for url in data.get("matched") or []]
+            if matched:
+                insert_observation(
+                    settings.db_path, run_id, source=source_id, category="reputation",
+                    severity="high",
+                    title=f"{data.get('domain') or target.value} appears in live phishing",
+                    detail=" · ".join(matched[:5])
+                    + (f" (+{len(matched) - 5} more)" if len(matched) > 5 else ""),
+                    data={"matched": matched[:20], "feed_size": data.get("feed_size")},
+                )
+
+        elif source_id == "blocklists":
+            matches = data.get("matches") or []
+            if matches:
+                listing = ", ".join(
+                    f"{item.get('cidr')} ({item.get('feed')})"
+                    for item in matches[:10]
+                    if isinstance(item, dict)
+                )
+                insert_observation(
+                    settings.db_path, run_id, source=source_id, category="reputation",
+                    severity="high",
+                    title=f"{data.get('ip') or target.value} is listed as an attack source",
+                    detail=listing,
+                    data={"matches": matches[:20]},
+                )
+
+        elif source_id == "greynoise":
+            classification = str(data.get("classification") or "")
+            if data.get("seen") and classification in {"malicious", "benign"}:
+                insert_observation(
+                    settings.db_path, run_id, source=source_id, category="exposure",
+                    severity="high" if classification == "malicious" else "info",
+                    title=(
+                        f"{data.get('ip') or target.value} is observed scanning the internet "
+                        f"({classification})"
+                    ),
+                    detail="GreyNoise classifies this address from its own sensors; "
+                    f"last seen {data.get('last_seen') or 'recently'}.",
+                    data={
+                        "classification": classification,
+                        "noise": data.get("noise"),
+                        "riot": data.get("riot"),
+                        "link": data.get("link"),
+                    },
+                )
+
         elif source_id == "http":
             host = str(data.get("host") or target.value)
             insert_entity(
@@ -640,6 +946,16 @@ def extract_entities(
                     "missing_security_headers": data.get("missing_security_headers"),
                 },
             )
+            # Severity-ranked posture findings from the same single request.
+            audit = [item for item in (data.get("audit") or []) if isinstance(item, dict)]
+            for finding in audit[:8]:
+                insert_observation(
+                    settings.db_path, run_id, source=source_id, category="surface",
+                    severity=str(finding.get("severity") or "info"),
+                    title=f"{finding.get('title')} on {host}",
+                    detail=finding.get("detail"),
+                    data={"check": finding.get("id")},
+                )
 
         elif source_id == "nmap":
             address = str(data.get("ip") or target.value)
@@ -658,7 +974,13 @@ def extract_entities(
             if ports:
                 listing = ", ".join(
                     f"{port.get('port')}/{port.get('protocol') or 'tcp'}"
-                    f" ({port.get('service') or 'unknown'})"
+                    f" ({port.get('service') or 'unknown'}"
+                    + (
+                        f" {port.get('product')} {port.get('version')}".rstrip()
+                        if port.get("product") or port.get("version")
+                        else ""
+                    )
+                    + ")"
                     for port in ports[:20]
                     if isinstance(port, dict)
                 )
@@ -668,6 +990,40 @@ def extract_entities(
                     title=f"{len(ports)} open TCP port(s) on {address}",
                     detail=listing,
                     data={"ports": ports, "ports_scanned": data.get("ports_scanned")},
+                )
+
+        elif source_id == "nvd":
+            matches = [
+                match for match in (data.get("matches") or [])
+                if isinstance(match, dict)
+            ]
+            # One finding per CVE, highest score first, capped: the full list
+            # lives on the Vulnerabilities card regardless.
+            for match in matches[:10]:
+                severity = str(match.get("severity") or "info")
+                products = ", ".join(
+                    str(product) for product in (match.get("products") or [])[:4]
+                ) or str(target.value)
+                ports = match.get("ports") or []
+                where = f" on port {ports[0]}" if ports else ""
+                insert_observation(
+                    settings.db_path, run_id, source=source_id,
+                    category="vulnerability", severity=severity,
+                    title=f"{match.get('cve')} affects {products}{where}",
+                    detail=(
+                        (str(match.get("summary") or "").strip() + " — ")
+                        if match.get("summary") else ""
+                    )
+                    + "matched by service version: potential, not verified. "
+                    "Verify with Template checks.",
+                    data={
+                        "cve": match.get("cve"),
+                        "score": match.get("score"),
+                        "url": match.get("url"),
+                        "products": match.get("products"),
+                        "ports": ports,
+                        "basis": data.get("basis"),
+                    },
                 )
 
         elif source_id == "nuclei":
@@ -705,6 +1061,102 @@ def extract_entities(
                     data=finding,
                 )
 
+        elif source_id == "tls":
+            host = str(data.get("host") or target.value)
+            cert = data.get("certificate")
+            if isinstance(cert, dict) and cert:
+                insert_entity(
+                    settings.db_path, run_id, "certificate", f"tls:{host}",
+                    {
+                        "host": host,
+                        "port": data.get("port"),
+                        "protocol": data.get("protocol"),
+                        "cipher": data.get("cipher"),
+                        "verified": data.get("verified"),
+                        "verify_error": data.get("verify_error"),
+                        **cert,
+                    },
+                    source_id,
+                )
+                expired = bool(cert.get("expired"))
+                expiring = bool(cert.get("expiring_soon"))
+                unverified = data.get("verified") is False
+                if expired:
+                    severity = "high"
+                    title = (
+                        f"Certificate for {host} expired on {cert.get('not_after') or '?'}"
+                    )
+                elif unverified:
+                    severity = "high"
+                    title = f"Certificate for {host} does not validate"
+                elif expiring:
+                    severity = "medium"
+                    title = (
+                        f"Certificate for {host} expires in "
+                        f"{cert.get('days_until_expiry')} days"
+                    )
+                else:
+                    severity = "info"
+                    title = f"Certificate for {host} is valid until {cert.get('not_after')}"
+                insert_observation(
+                    settings.db_path, run_id, source=source_id, category="surface",
+                    severity=severity,
+                    title=title,
+                    detail=(
+                        f"{data.get('protocol') or 'TLS'} · "
+                        f"{(data.get('cipher') or {}).get('name') or 'no cipher'} · "
+                        f"{cert.get('issuer_cn') or cert.get('issuer') or 'unknown issuer'}"
+                        f" · {cert.get('san_count') or 0} SAN(s)"
+                        + (f" · {data.get('verify_error')}" if data.get("verify_error") else "")
+                    ),
+                    data={
+                        "verified": data.get("verified"),
+                        "verify_error": data.get("verify_error"),
+                        "not_after": cert.get("not_after"),
+                        "days_until_expiry": cert.get("days_until_expiry"),
+                        "matches_host": cert.get("matches_host"),
+                        "sha256": cert.get("sha256"),
+                    },
+                )
+
+        elif source_id == "axfr":
+            host = str(data.get("domain") or target.value)
+            if data.get("allowed"):
+                insert_entity(
+                    settings.db_path, run_id, "enrichment", f"axfr:{host}",
+                    {
+                        "domain": host,
+                        "server": data.get("server"),
+                        "nameserver": data.get("nameserver"),
+                        "record_count": data.get("record_count"),
+                        "types": data.get("types"),
+                        "truncated": data.get("truncated"),
+                    },
+                    source_id,
+                )
+                insert_observation(
+                    settings.db_path, run_id, source=source_id, category="exposure",
+                    severity="high",
+                    title=f"{host} allows a full DNS zone transfer",
+                    detail=(
+                        f"{data.get('record_count')} records served by "
+                        f"{data.get('nameserver')} ({data.get('server')}) — anyone can "
+                        "request this zone. Restrict transfers to named secondaries."
+                    ),
+                    data={"types": data.get("types"), "server": data.get("server")},
+                )
+            else:
+                insert_observation(
+                    settings.db_path, run_id, source=source_id, category="surface",
+                    severity="info",
+                    title=f"Zone transfer refused for {host}",
+                    detail=(
+                        f"{(data.get('nameservers') or [])} answered "
+                        f"{data.get('outcome')}: expected and healthy."
+                    ),
+                    data={"outcome": data.get("outcome"), "attempts": data.get("attempts")},
+                )
+
     for hostname in sorted(hosts):
         insert_entity(settings.db_path, run_id, "hostname", hostname, {"hostname": hostname}, None)
     for address in sorted(ips):
@@ -721,6 +1173,28 @@ def _harvest_enrichment(
     )
 
 
+# Run options the API accepts. Anything else is rejected rather than
+# silently dropped, so a typo in the caller shows up as an error.
+RUN_OPTIONS = {
+    "version_detect": bool,  # nmap -sV: service versions + CPE fingerprints
+}
+
+
+def _normalize_options(options: dict[str, Any] | None) -> dict[str, Any]:
+    if not options:
+        return {}
+    unknown = sorted(set(options) - set(RUN_OPTIONS))
+    if unknown:
+        raise ValueError(f"unknown run option: {', '.join(unknown)}")
+    normalized: dict[str, Any] = {}
+    for key, value in options.items():
+        expected = RUN_OPTIONS[key]
+        if not isinstance(value, expected):
+            raise ValueError(f"run option {key} must be {expected.__name__}")
+        normalized[key] = value
+    return normalized
+
+
 def create_run(
     settings: Settings,
     target_value: str,
@@ -730,6 +1204,7 @@ def create_run(
     sources: list[str] | None = None,
     aggressive: bool = False,
     active_sources: list[str] | None = None,
+    options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .validation import ValidationError, parse_target, parse_website
 
@@ -773,6 +1248,7 @@ def create_run(
         if not aggressive:
             raise ValidationError("active_sources requires aggressive=true")
     include_aggressive = bool(aggressive)
+    normalized_options = _normalize_options(options)
     plan = build_plan(
         target.kind,
         layer,
@@ -790,6 +1266,7 @@ def create_run(
             list(active_sources) if active_sources is not None else None
         ),
         "aggressive": include_aggressive,
+        "options": normalized_options,
         "budget_seconds": settings.run_budget_seconds,
     }
     insert_row = connect(settings.db_path)
@@ -862,7 +1339,10 @@ def execute_run(settings: Settings, run_id: str) -> dict[str, Any]:
 
     update_run_status(settings.db_path, run_id, "running", started_at=utcnow())
     try:
-        results = run_sources(settings, run_id, target, plan, budget)
+        results = run_sources(
+            settings, run_id, target, plan, budget,
+            options=meta.get("options"),
+        )
         extract_entities(settings, run_id, target, results)
         update_run_status(settings.db_path, run_id, "complete", finished_at=utcnow())
     except Exception as exc:  # noqa: BLE001 - surface orchestration failure on the run
@@ -879,6 +1359,7 @@ def start_run_in_background(
     sources: list[str] | None = None,
     aggressive: bool = False,
     active_sources: list[str] | None = None,
+    options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create a run and execute it on a worker thread. Returns the run handle."""
     import threading
@@ -891,6 +1372,7 @@ def start_run_in_background(
         sources=sources,
         aggressive=aggressive,
         active_sources=active_sources,
+        options=options,
     )
     run_id = created["id"]
 

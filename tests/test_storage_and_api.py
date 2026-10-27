@@ -55,21 +55,21 @@ def test_api_health_and_sources(api, settings, monkeypatch):
     payload = response.get_json()
     assert payload["status"] == "ok"
     assert payload["database"] is True
-    assert payload["sources_registered"] == 18
+    assert payload["sources_registered"] == 26  # 25 sources + NVD CVE matching
     assert payload["cache"] == {"entries": 0, "live": 0}
 
     response = api.get("/api/sources")
     assert response.status_code == 200
     payload = response.get_json()
     assert payload["summary"] == {
-        "core": 10,
-        "core_implemented": 10,
+        "core": 16,
+        "core_implemented": 16,
         "enrichment": 5,
         "enrichment_implemented": 5,
-        "aggressive": 3,
-        "aggressive_implemented": 3,
-        "aggressive_available": 3,
-        "keyless": 10,
+        "aggressive": 5,
+        "aggressive_implemented": 5,
+        "aggressive_available": 5,
+        "keyless": 16,
     }
     by_id = {item["id"]: item for item in payload["sources"]}
     assert by_id["internetdb"]["implemented"] is True

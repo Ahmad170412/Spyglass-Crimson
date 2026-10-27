@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}?v=8">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}?v=13">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to dashboard</a>
@@ -64,13 +64,6 @@
           </svg>
           Settings
         </a>
-        <a class="nav-item" href="#results" data-view="results">
-          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <rect x="2.5" y="2" width="11" height="12" rx="1" stroke="currentColor"/>
-            <path d="M5 5.5h6M5 8h6M5 10.5h4" stroke="currentColor"/>
-          </svg>
-          Results
-        </a>
       </nav>
 
     </aside>
@@ -105,42 +98,6 @@
             </div>
           </section>
 
-          <section class="block" aria-labelledby="scannersTitle">
-            <div class="block-head">
-              <h2 id="scannersTitle">Active modules</h2>
-              <span class="block-meta">Authorization required</span>
-            </div>
-
-            <div class="source-list">
-              <div class="source-row">
-                <div class="source-main">
-                  <span class="source-name">HTTP probe</span>
-                  <span class="source-detail">One HTTPS GET: status, headers, title, redirect.</span>
-                </div>
-                <span class="source-state">
-                  <span class="status status--warn"><span class="status-dot"></span>Gated</span>
-                </span>
-              </div>
-              <div class="source-row">
-                <div class="source-main">
-                  <span class="source-name">Port scan</span>
-                  <span class="source-detail">Top 100 TCP ports with nmap. Needs nmap on PATH.</span>
-                </div>
-                <span class="source-state">
-                  <span class="status status--warn"><span class="status-dot"></span>Gated</span>
-                </span>
-              </div>
-              <div class="source-row">
-                <div class="source-main">
-                  <span class="source-name">Template checks</span>
-                  <span class="source-detail">Curated, rate-limited nuclei templates. Needs nuclei on PATH.</span>
-                </div>
-                <span class="source-state">
-                  <span class="status status--warn"><span class="status-dot"></span>Gated</span>
-                </span>
-              </div>
-            </div>
-          </section>
         </section>
 
         <!-- Website -------------------------------------------------- -->
@@ -181,7 +138,7 @@
             </div>
 
             <div class="auth-strip" data-auth-strip hidden>
-              <p><strong>Aggressive mode.</strong> Sends traffic from this machine to the target: one HTTPS request, a bounded TCP port scan, and rate-limited template checks. Only continue on infrastructure you own or have written permission to test.</p>
+              <p><strong>Aggressive mode.</strong> Sends traffic from this machine to the target. Only continue on infrastructure you own or have written permission to test.</p>
               <label class="auth-check">
                 <input type="checkbox" data-auth-check>
                 I have authorization
@@ -198,7 +155,7 @@
                 <input type="checkbox" name="website-tool" value="rdap" checked>
                 <span class="tool-main">
                   <span class="tool-name">WHOIS</span>
-                  <span class="tool-desc">Registrar, key dates, nameservers</span>
+                  <span class="tool-desc">Registrar &amp; dates</span>
                 </span>
                 <span class="tool-tag">RDAP</span>
               </label>
@@ -207,7 +164,7 @@
                 <input type="checkbox" name="website-tool" value="dns" checked>
                 <span class="tool-main">
                   <span class="tool-name">DNS records</span>
-                  <span class="tool-desc">A, AAAA, MX, TXT, CAA</span>
+                  <span class="tool-desc">Records via DoH</span>
                 </span>
                 <span class="tool-tag">DoH</span>
               </label>
@@ -216,7 +173,7 @@
                 <input type="checkbox" name="website-tool" value="ct" checked>
                 <span class="tool-main">
                   <span class="tool-name">Certificate logs</span>
-                  <span class="tool-desc">Hostnames published in CT logs</span>
+                  <span class="tool-desc">CT history</span>
                 </span>
                 <span class="tool-tag">crt.sh</span>
               </label>
@@ -225,7 +182,7 @@
                 <input type="checkbox" name="website-tool" value="subdomains" checked>
                 <span class="tool-main">
                   <span class="tool-name">Subdomains</span>
-                  <span class="tool-desc">Hostnames derived from CT logs</span>
+                  <span class="tool-desc">From CT logs</span>
                 </span>
                 <span class="tool-tag">Derived</span>
               </label>
@@ -234,9 +191,36 @@
                 <input type="checkbox" name="website-tool" value="wayback" checked>
                 <span class="tool-main">
                   <span class="tool-name">Historical URLs</span>
-                  <span class="tool-desc">Archived paths and old hosts</span>
+                  <span class="tool-desc">Wayback archive</span>
                 </span>
                 <span class="tool-tag">Wayback</span>
+              </label>
+
+              <label class="tool-row">
+                <input type="checkbox" name="website-tool" value="commoncrawl" checked>
+                <span class="tool-main">
+                  <span class="tool-name">Common Crawl</span>
+                  <span class="tool-desc">Second archive</span>
+                </span>
+                <span class="tool-tag">CC</span>
+              </label>
+
+              <label class="tool-row">
+                <input type="checkbox" name="website-tool" value="passivedns" checked>
+                <span class="tool-main">
+                  <span class="tool-name">Passive DNS</span>
+                  <span class="tool-desc">Historical answers</span>
+                </span>
+                <span class="tool-tag">pdns</span>
+              </label>
+
+              <label class="tool-row">
+                <input type="checkbox" name="website-tool" value="openphish" checked>
+                <span class="tool-main">
+                  <span class="tool-name">OpenPhish</span>
+                  <span class="tool-desc">Phishing targets</span>
+                </span>
+                <span class="tool-tag">phishing</span>
               </label>
             </div>
 
@@ -250,7 +234,7 @@
                 <input type="checkbox" name="website-tool" value="http" disabled>
                 <span class="tool-main">
                   <span class="tool-name">HTTP probe</span>
-                  <span class="tool-desc">One HTTPS request: status, headers, title, redirect</span>
+                  <span class="tool-desc">One HTTPS request</span>
                 </span>
                 <span class="tool-tag" data-active-tag>1 request</span>
               </label>
@@ -259,18 +243,44 @@
                 <input type="checkbox" name="website-tool" value="nmap" disabled>
                 <span class="tool-main">
                   <span class="tool-name">Port scan</span>
-                  <span class="tool-desc">Top 100 TCP ports, one host, 30s cap</span>
+                  <span class="tool-desc">Top 100 TCP ports</span>
                 </span>
                 <span class="tool-tag" data-active-tag>nmap</span>
+              </label>
+
+              <label class="tool-opt is-off" data-tool-opt>
+                <input type="checkbox" name="website-version-detect" data-version-detect disabled>
+                <span class="tool-main">
+                  <span class="tool-name">Detect service versions</span>
+                  <span class="tool-desc">Adds -sV product & version fingerprints for CVE matching — slower scan</span>
+                </span>
               </label>
 
               <label class="tool-row is-locked" data-aggressive data-active-source="nuclei">
                 <input type="checkbox" name="website-tool" value="nuclei" disabled>
                 <span class="tool-main">
                   <span class="tool-name">Template checks</span>
-                  <span class="tool-desc">Curated, rate-limited checks, one host</span>
+                  <span class="tool-desc">Curated checks</span>
                 </span>
                 <span class="tool-tag" data-active-tag>nuclei</span>
+              </label>
+
+              <label class="tool-row is-locked" data-aggressive data-active-source="tls">
+                <input type="checkbox" name="website-tool" value="tls" disabled>
+                <span class="tool-main">
+                  <span class="tool-name">TLS certificate</span>
+                  <span class="tool-desc">One handshake</span>
+                </span>
+                <span class="tool-tag" data-active-tag>1 handshake</span>
+              </label>
+
+              <label class="tool-row is-locked" data-aggressive data-active-source="axfr">
+                <input type="checkbox" name="website-tool" value="axfr" disabled>
+                <span class="tool-main">
+                  <span class="tool-name">Zone transfer</span>
+                  <span class="tool-desc">One AXFR attempt</span>
+                </span>
+                <span class="tool-tag" data-active-tag>AXFR</span>
               </label>
             </div>
 
@@ -281,6 +291,8 @@
 
             <p class="form-note" data-form-note role="status" hidden></p>
           </form>
+
+          <div class="tab-results" data-results-host="website" hidden></div>
         </section>
 
         <!-- IP ------------------------------------------------------- -->
@@ -321,7 +333,7 @@
             </div>
 
             <div class="auth-strip" data-auth-strip hidden>
-              <p><strong>Aggressive mode.</strong> Sends traffic from this machine to the target: one HTTPS request, a bounded TCP port scan, and rate-limited template checks. Only continue on infrastructure you own or have written permission to test.</p>
+              <p><strong>Aggressive mode.</strong> Sends traffic from this machine to the target. Only continue on infrastructure you own or have written permission to test.</p>
               <label class="auth-check">
                 <input type="checkbox" data-auth-check>
                 I have authorization
@@ -338,7 +350,7 @@
                 <input type="checkbox" name="ip-tool" value="rdap" checked>
                 <span class="tool-main">
                   <span class="tool-name">WHOIS</span>
-                  <span class="tool-desc">Allocation, abuse contacts, netblock</span>
+                  <span class="tool-desc">Allocation &amp; netblock</span>
                 </span>
                 <span class="tool-tag">RDAP</span>
               </label>
@@ -347,7 +359,7 @@
                 <input type="checkbox" name="ip-tool" value="ptr" checked>
                 <span class="tool-main">
                   <span class="tool-name">Reverse DNS</span>
-                  <span class="tool-desc">PTR records for the address</span>
+                  <span class="tool-desc">Reverse records</span>
                 </span>
                 <span class="tool-tag">PTR</span>
               </label>
@@ -356,7 +368,7 @@
                 <input type="checkbox" name="ip-tool" value="asn" checked>
                 <span class="tool-main">
                   <span class="tool-name">ASN &amp; routing</span>
-                  <span class="tool-desc">Origin network, prefix, country</span>
+                  <span class="tool-desc">Prefix &amp; country</span>
                 </span>
                 <span class="tool-tag">RIPE</span>
               </label>
@@ -365,7 +377,7 @@
                 <input type="checkbox" name="ip-tool" value="internetdb" checked>
                 <span class="tool-main">
                   <span class="tool-name">Exposed services</span>
-                  <span class="tool-desc">Keyless ports, hostnames, tags, CVEs</span>
+                  <span class="tool-desc">Ports &amp; CVEs</span>
                 </span>
                 <span class="tool-tag">InternetDB</span>
               </label>
@@ -374,7 +386,7 @@
                 <input type="checkbox" name="ip-tool" value="tor" checked>
                 <span class="tool-main">
                   <span class="tool-name">Tor exits</span>
-                  <span class="tool-desc">Is this address a live Tor exit node?</span>
+                  <span class="tool-desc">Exit-node check</span>
                 </span>
                 <span class="tool-tag">Tor</span>
               </label>
@@ -383,9 +395,36 @@
                 <input type="checkbox" name="ip-tool" value="spamhaus" checked>
                 <span class="tool-main">
                   <span class="tool-name">Spamhaus DROP</span>
-                  <span class="tool-desc">Hijacked and bulletproof-hosting ranges</span>
+                  <span class="tool-desc">Bad netblocks</span>
                 </span>
                 <span class="tool-tag">DROP</span>
+              </label>
+
+              <label class="tool-row">
+                <input type="checkbox" name="ip-tool" value="blocklists" checked>
+                <span class="tool-main">
+                  <span class="tool-name">Attack blocklists</span>
+                  <span class="tool-desc">Attack feeds</span>
+                </span>
+                <span class="tool-tag">feeds</span>
+              </label>
+
+              <label class="tool-row">
+                <input type="checkbox" name="ip-tool" value="passivedns" checked>
+                <span class="tool-main">
+                  <span class="tool-name">Passive DNS</span>
+                  <span class="tool-desc">Historical answers</span>
+                </span>
+                <span class="tool-tag">pdns</span>
+              </label>
+
+              <label class="tool-row">
+                <input type="checkbox" name="ip-tool" value="greynoise" checked>
+                <span class="tool-main">
+                  <span class="tool-name">GreyNoise</span>
+                  <span class="tool-desc">Scanner intel</span>
+                </span>
+                <span class="tool-tag">GreyNoise</span>
               </label>
             </div>
 
@@ -399,7 +438,7 @@
                 <input type="checkbox" name="ip-tool" value="http" disabled>
                 <span class="tool-main">
                   <span class="tool-name">HTTP probe</span>
-                  <span class="tool-desc">One HTTPS request: status, headers, title, redirect</span>
+                  <span class="tool-desc">One HTTPS request</span>
                 </span>
                 <span class="tool-tag" data-active-tag>1 request</span>
               </label>
@@ -408,18 +447,35 @@
                 <input type="checkbox" name="ip-tool" value="nmap" disabled>
                 <span class="tool-main">
                   <span class="tool-name">Port scan</span>
-                  <span class="tool-desc">Top 100 TCP ports, one host, 30s cap</span>
+                  <span class="tool-desc">Top 100 TCP ports</span>
                 </span>
                 <span class="tool-tag" data-active-tag>nmap</span>
+              </label>
+
+              <label class="tool-opt is-off" data-tool-opt>
+                <input type="checkbox" name="ip-version-detect" data-version-detect disabled>
+                <span class="tool-main">
+                  <span class="tool-name">Detect service versions</span>
+                  <span class="tool-desc">Adds -sV product & version fingerprints for CVE matching — slower scan</span>
+                </span>
               </label>
 
               <label class="tool-row is-locked" data-aggressive data-active-source="nuclei">
                 <input type="checkbox" name="ip-tool" value="nuclei" disabled>
                 <span class="tool-main">
                   <span class="tool-name">Template checks</span>
-                  <span class="tool-desc">Curated, rate-limited checks, one host</span>
+                  <span class="tool-desc">Curated checks</span>
                 </span>
                 <span class="tool-tag" data-active-tag>nuclei</span>
+              </label>
+
+              <label class="tool-row is-locked" data-aggressive data-active-source="tls">
+                <input type="checkbox" name="ip-tool" value="tls" disabled>
+                <span class="tool-main">
+                  <span class="tool-name">TLS certificate</span>
+                  <span class="tool-desc">One handshake</span>
+                </span>
+                <span class="tool-tag" data-active-tag>1 handshake</span>
               </label>
             </div>
 
@@ -430,23 +486,8 @@
 
             <p class="form-note" data-form-note role="status" hidden></p>
           </form>
-        </section>
 
-        <!-- Results -------------------------------------------------- -->
-        <section class="view" id="view-results" data-view-panel="results" aria-labelledby="resultsTitle" hidden>
-          <header class="view-head">
-            <h1 id="resultsTitle">Results</h1>
-            <p>Findings from your most recent run, grouped by entity type.</p>
-          </header>
-
-          <div data-results-host>
-            <p class="form-note">Loading…</p>
-          </div>
-
-          <div class="scan-foot">
-            <span class="scan-summary">Run history is kept locally</span>
-            <button class="btn-secondary" type="button" data-refresh-results>Refresh</button>
-          </div>
+          <div class="tab-results" data-results-host="ip" hidden></div>
         </section>
 
         <!-- Settings ------------------------------------------------- -->
@@ -466,7 +507,7 @@
               <div class="key-head">
                 <div class="key-info">
                   <h3>Shodan</h3>
-                  <p>Exposed services, banners, and organisation metadata.</p>
+                  <p>Banners &amp; services</p>
                 </div>
                 <span class="key-state" data-key-state="shodan"><span class="status-dot"></span>Not configured</span>
               </div>
@@ -484,7 +525,7 @@
               <div class="key-head">
                 <div class="key-info">
                   <h3>Censys</h3>
-                  <p>Certificates, hosts, and service banners.</p>
+                  <p>Host &amp; certificate index</p>
                 </div>
                 <span class="key-state" data-key-state="censys"><span class="status-dot"></span>Not configured</span>
               </div>
@@ -502,7 +543,7 @@
               <div class="key-head">
                 <div class="key-info">
                   <h3>IPinfo</h3>
-                  <p>ASN, country, and continent enrichment.</p>
+                  <p>ASN enrichment</p>
                 </div>
                 <span class="key-state" data-key-state="ipinfo"><span class="status-dot"></span>Not configured</span>
               </div>
@@ -520,7 +561,7 @@
               <div class="key-head">
                 <div class="key-info">
                   <h3>AlienVault OTX</h3>
-                  <p>Passive DNS history for subdomain pivots.</p>
+                  <p>DNS pivots</p>
                 </div>
                 <span class="key-state" data-key-state="otx"><span class="status-dot"></span>Not configured</span>
               </div>
@@ -538,7 +579,7 @@
               <div class="key-head">
                 <div class="key-info">
                   <h3>urlscan.io</h3>
-                  <p>Historical page scans and metadata.</p>
+                  <p>Page scans</p>
                 </div>
                 <span class="key-state" data-key-state="urlscan"><span class="status-dot"></span>Not configured</span>
               </div>
@@ -553,13 +594,37 @@
             </div>
           </section>
 
-          <p class="settings-note">Keys are stored in your local keychain (or an encrypted file) and are only ever sent to their own provider. They are never written to the database and never returned to the browser.</p>
+          <section class="block" aria-labelledby="egressTitle">
+            <div class="block-head">
+              <h2 id="egressTitle">Network egress</h2>
+              <span class="block-meta" data-egress-state>Loading…</span>
+            </div>
+
+            <div class="source-list">
+              <div class="source-row">
+                <div class="source-main">
+                  <span class="source-name">Passive lookups</span>
+                  <span class="source-detail" data-egress-detail>Checking this server…</span>
+                </div>
+                <span class="source-state" data-egress-badge></span>
+              </div>
+              <div class="source-row">
+                <div class="source-main">
+                  <span class="source-name">Active modules</span>
+                  <span class="source-detail">Always direct from this machine — the private-address check cannot be bypassed</span>
+                </div>
+                <span class="source-state"><span class="status status--warn"><span class="status-dot"></span>Direct</span></span>
+              </div>
+            </div>
+
+            <p class="settings-note">Passive lookups follow the server's proxy setting. Start it with <code>SPYGLASS_TOR=1</code> for the local Tor SOCKS port, or <code>SPYGLASS_PROXY=socks5h://host:port</code> for any SOCKS5/HTTP proxy — <code>socks5h</code> also sends name lookups through the proxy. Restart the server to apply a change.</p>
+          </section>            <p class="settings-note">Keys are stored in your local keychain and are only ever sent to their own provider — never to the database or the browser.</p>
         </section>
 
       </div>
     </main>
   </div>
 
-  <script src="{{ url_for('static', filename='js/app.js') }}?v=9"></script>
+  <script src="{{ url_for('static', filename='js/app.js') }}?v=16"></script>
 </body>
 </html>

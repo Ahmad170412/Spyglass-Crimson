@@ -1,6 +1,6 @@
 # Contributing to Spyglass-Crimson
 
-Thanks for your interest. This project is **passive by default**, with three
+Thanks for your interest. This project is **passive by default**, with five
 bounded and gated active modules, and the contribution guidelines exist mostly to
 protect that property.
 

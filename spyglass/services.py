@@ -14,6 +14,7 @@ def build_context(settings: Settings) -> SourceContext:
             timeout=settings.http_timeout,
             user_agent=settings.user_agent,
             retries=settings.http_retries,
+            proxy=settings.proxy_url,
         ),
     )
 

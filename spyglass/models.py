@@ -31,6 +31,9 @@ class SourceContext:
     cache: Cache
     http: HttpClient
     counters: dict[str, int] = field(default_factory=dict)
+    # Per-run options chosen at start (e.g. nmap version detection). Read-only
+    # during a run; shared across the parallel source pool.
+    options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

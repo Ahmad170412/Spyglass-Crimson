@@ -64,6 +64,25 @@ class KeyedSource(Source):
     def timeout(self, ctx: SourceContext) -> float | None:
         return None
 
+    def fetch_guarded(
+        self, target: Target, ctx: SourceContext, key: str
+    ) -> httpx.Response:
+        """Fetch with redacted transport errors.
+
+        Keyed requests carry the API key in the URL or headers, and httpx
+        puts the request URL into some error strings — those must never reach
+        run records, credential history, or API responses.
+        """
+        from spyglass.http import redact_secrets
+
+        try:
+            return self.fetch(target, ctx, key)
+        except httpx.HTTPError as exc:
+            raise SourceError(
+                f"{self.label} request failed: {redact_secrets(str(exc))}",
+                retryable=isinstance(exc, httpx.TransportError),
+            ) from None
+
     def run(self, target: Target, ctx: SourceContext) -> SourceResult:
         if not self.accepts_target(target):
             raise SourceError(f"{self.label} does not accept {target.kind} targets")
@@ -73,7 +92,7 @@ class KeyedSource(Source):
         if isinstance(cached, dict):
             return self.result_from_cache(cached)
 
-        response = self.fetch(target, ctx, key)
+        response = self.fetch_guarded(target, ctx, key)
         self._check_status(response)
         try:
             payload = response.json()

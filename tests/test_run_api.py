@@ -77,6 +77,39 @@ def keyless_ip_routes(address="1.1.1.1"):
         ("https://check.torproject.org/torbulkexitlist", "203.0.113.9\n"),
         ("https://www.spamhaus.org/drop/drop_v4.json", '{"cidr":"203.0.113.0/24","sblid":"SBL-TEST","rir":"arin"}\n'),
         ("https://www.spamhaus.org/drop/drop_v6.json", ""),
+        (
+            "https://api.mnemonic.no/pdns/v3/",
+            {
+                "count": 1,
+                "data": [
+                    {
+                        "query": "one.one.one.one",
+                        "answer": address,
+                        "rrtype": "a",
+                        "rrclass": "in",
+                        "times": 7,
+                    }
+                ],
+            },
+        ),
+        (
+            "https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
+            "203.0.113.9\n",
+        ),
+        ("https://lists.blocklist.de/lists/all.txt", "198.51.100.44\n"),
+        (
+            f"https://api.greynoise.io/v3/community/{address}",
+            {
+                "ip": address,
+                "noise": False,
+                "riot": True,
+                "classification": "benign",
+                "name": "cloudflare",
+                "link": "",
+                "last_seen": "2026-10-25",
+                "message": "Success",
+            },
+        ),
     ]
 
 
@@ -115,7 +148,7 @@ def test_run_endpoints_round_trip(api, settings, fake_http):
     assert detail.status_code == 200
     payload = detail.get_json()
     assert payload["status"] == "complete"
-    assert payload["summary"]["sources_total"] == 10
+    assert payload["summary"]["sources_total"] == len(created["plan"])
     assert payload["summary"]["failed"] == 0
     sources = {s["source"]: s["status"] for s in payload["source_runs"]}
     assert sources["internetdb"] == "ok"
@@ -212,6 +245,28 @@ def test_aggressive_gate_endpoints(api, settings):
     listed = api.get("/api/authorizations").get_json()["authorizations"]
     assert listed[0]["target"] == "1.1.1.1"
     assert "secret" not in str(listed).lower()
+
+
+def test_aggressive_gate_normalizes_what_the_caller_sends(api):
+    # A URL must open the gate for the domain it resolves to, not read false.
+    created = api.post(
+        "/api/authorizations", json={"target": "https://example.com/path?q=1"}
+    )
+    assert created.status_code == 201
+    assert created.get_json()["target"] == "example.com"
+
+    opened = api.get("/api/aggressive-gate?target=example.com").get_json()
+    assert opened["allowed"] is True
+
+    via_url = api.get(
+        "/api/aggressive-gate?target=https%3A%2F%2Fexample.com%2Fpath"
+    ).get_json()
+    assert via_url["allowed"] is True
+    assert via_url["target"] == "example.com"
+
+    # Anything that does not parse still answers false rather than crashing.
+    odd = api.get("/api/aggressive-gate?target=ftp%3A%2F%2Fexample.com").get_json()
+    assert odd["allowed"] is False
 
 
 def test_credentials_status_never_returns_key_values(api, settings):
