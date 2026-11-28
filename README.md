@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo.svg" alt="Spyglass-Crimson logo" width="320"/>
+<img src="assets/logo.png" alt="Spyglass-Crimson logo" width="320"/>
 
 # Spyglass-Crimson
 
@@ -557,7 +557,7 @@ Spyglass-Crimson/
 ├── .github/
 │   └── workflows/ci.yml    # Test matrix: Ubuntu + Windows, Python 3.9–3.12
 ├── assets/
-│   ├── logo.svg            # Project logo
+│   ├── logo.png            # Project logo
 │   ├── overview.png        # Source inventory
 │   ├── website-form.png    # Website recon form
 │   └── results.png         # Results view
